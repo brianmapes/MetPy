@@ -10,7 +10,8 @@ import pytest
 import metpy.calc as mpcalc
 from metpy.constants import Cp_d, g
 from metpy.plots import EnergyMassDiagram
-from metpy.plots.energy_mass import _gaussian_representatives, _hydrostatic_height
+from metpy.plots.energy_mass import (_gaussian_representatives, _hydrostatic_height,
+                                     _parcel_top, _split_path)
 from metpy.testing import assert_almost_equal, autoclose_figure
 from metpy.units import units
 
@@ -40,6 +41,7 @@ def test_energy_mass_api(sounding):
     emd.plot_detrainment_histogram()
     emd.plot_parcel()
     emd.shade_cape()
+    emd.shade_cin()
     emd.mark_level(900 * units.hPa, color='darkorange')
     emd.plot_displacement_whiskers()
     wind = np.linspace(-10, 30, p.size) * units('m/s')
@@ -184,3 +186,92 @@ def test_plot_barbs_plot_units():
                        plot_units='knots')
         with pytest.raises(ValueError, match='units must be attached'):
             emd.plot_barbs(p, [10, 20], [0, 5], plot_units='knots')
+
+
+def test_virtual_saturation_mse_matches_environment_tv(sounding):
+    """Test that a saturated parcel with h = h_sv has the environment's virtual T."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        prof = emd.profile
+        # Invert h_sv for temperature: cp T + g z + Lv qs(T) = h_sv, by bisection
+        lo, hi = (t - 10 * units.delta_degC).to('K'), (t + 10 * units.delta_degC).to('K')
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            h = mpcalc.moist_static_energy(prof['height'], mid,
+                                           mpcalc.saturation_mixing_ratio(p, mid)
+                                           / (1 + mpcalc.saturation_mixing_ratio(p, mid)))
+            too_warm = h > prof['smse_virtual']
+            hi = np.where(too_warm, mid, hi)
+            lo = np.where(too_warm, lo, mid)
+        tv_parcel = mpcalc.virtual_temperature(mid, mpcalc.saturation_mixing_ratio(p, mid))
+        tv_env = mpcalc.virtual_temperature(t, mpcalc.mixing_ratio_from_specific_humidity(q))
+        assert_almost_equal(tv_parcel, tv_env.to('K'), 3)
+        # The vapor virtual effect lowers the threshold, and raises s_v above s
+        assert np.all(prof['smse_virtual'] <= prof['smse'])
+        assert np.all(prof['dse_virtual'] >= prof['dse'])
+
+
+def test_lcl_matches_mixed_parcel(sounding):
+    """Test the diagram's LCL against MetPy's mixed-parcel LCL."""
+    p, t, q = sounding
+    td = mpcalc.dewpoint_from_specific_humidity(p, q)
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        lcl_p, _ = mpcalc.lcl(*mpcalc.mixed_parcel(p, t, td, depth=50 * units.hPa))
+        assert_almost_equal(emd.profile['lcl_pressure'], lcl_p, 0)
+        assert emd.profile['lfc_pressure'] <= emd.profile['lcl_pressure']
+
+
+def test_virtual_off(sounding):
+    """Test that virtual=False tests buoyancy with s and h_s and skips the dotted curves."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        artists = emd.plot_profile(p, t, q, virtual=False)
+        assert 'dse_virtual' not in artists
+        assert emd.profile['buoyancy_threshold'] is emd.profile['smse']
+        assert_almost_equal(emd.profile['parcel_subcloud'],
+                            np.full(p.size, 1) * emd.profile['parcel_dse'])
+        assert len(emd.shade_cin()) == 2
+
+
+def test_parcel_line_stops_at_top(sounding):
+    """Test that the parcel path ends where it stops being buoyant, faint below the LCL."""
+    p, t, q = sounding
+    t = t + np.interp(p.m, [150, 300, 400, 1000], [12, 12, 0, 0]) * units.delta_degC
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        below, subcloud, above = emd.plot_parcel()
+        # Paths run one level past the last buoyant level, like the entraining parcels
+        last_buoyant, end = np.sort(above.get_ydata())[1::-1]
+        assert end > p[-1].m
+        h = emd.profile['parcel_mse'].m_as('kJ/kg')
+        threshold = emd.profile['buoyancy_threshold'].m_as('kJ/kg')
+        assert h > np.interp(last_buoyant, p.m[::-1], threshold[::-1])
+        assert h <= np.interp(end, p.m[::-1], threshold[::-1])
+        assert below.get_ydata().min() == pytest.approx(emd.profile['lcl_pressure'].m)
+        assert below.get_color() != above.get_color()
+        assert subcloud.get_linestyle() == ':'
+
+
+def test_parcel_top_cases():
+    """Test the parcel top for buoyant layers, buoyancy to the top, and none."""
+    assert _parcel_top(np.array([1, 0, 1, 1, 0, 0], dtype=bool), 1) == (3, True)
+    assert _parcel_top(np.array([0, 0, 1, 1], dtype=bool), 1) == (2, True)
+    assert _parcel_top(np.array([0, 0, 0, 0], dtype=bool), 1) == (1, False)
+
+
+def test_split_path_ends():
+    """Test splitting a path when the split lies outside it."""
+    h, p = np.array([1., 2., 3.]), np.array([900., 800., 700.])
+    below, above = _split_path(h, p, 950.)
+    assert below is None and len(above) == 3
+    below, above = _split_path(h, p, 600.)
+    assert above is None and len(below) == 3
+    below, above = _split_path(h, p, 850.)
+    assert_almost_equal(below[-1], [1.5, 850.])
+    assert_almost_equal(above[0], [1.5, 850.])

@@ -56,19 +56,22 @@ emd = EnergyMassDiagram(fig)
 emd.plot_profile(p, T, q, z)
 emd.plot_relative_humidity_lines()
 emd.plot_barbs(p, u, v)
-emd.ax.legend(loc='upper left')
+emd.ax.legend(loc='center left')
 
 ###########################################
-# The full diagram. The lifted parcel is the mass-weighted mean of the lowest 50 hPa (set
-# ``mixed_layer_depth`` in `~metpy.plots.EnergyMassDiagram.plot_profile` to change that),
-# so mixed-layer CAPE and LCL are the matching values to print. On top of the profiles are
-# the parcel and its buoyant area, LCL and LFC marks, adiabatic displacement whiskers, an
-# ensemble of entraining parcels with the distribution of their detrainment levels, wind
-# barbs, and a hodograph inset placed with ordinary matplotlib tools.
+# The full diagram. The lifted parcel's dry static energy and humidity are mass-weighted
+# means over the lowest 50 hPa (set ``mixed_layer_depth`` in
+# `~metpy.plots.EnergyMassDiagram.plot_profile` to change that), and the diagram finds that
+# parcel's LCL and LFC itself, so mixed-layer CAPE and CIN are the matching values to print.
+# Below the LCL the parcel path is faint, and buoyancy is judged by virtual dry static
+# energy :math:`s_v` (dotted): the parcel's dotted green line against the environment's
+# dotted black. Above it, buoyancy is judged by :math:`h` against :math:`h_{s,v}` (dotted
+# red). Negative buoyancy below the LFC is shaded purple, positive green. Also shown are
+# adiabatic displacement whiskers, an ensemble of entraining parcels with the distribution
+# of their detrainment levels, wind barbs, and a hodograph inset placed with ordinary
+# matplotlib tools.
 
 ml_depth = 50 * units.hPa
-ml_t, ml_td = mpcalc.mixed_layer(p, T, Td, depth=ml_depth)
-lcl_p, _ = mpcalc.lcl(p[0], ml_t, ml_td)
 cape, cin = mpcalc.mixed_layer_cape_cin(p, T, Td, depth=ml_depth)
 
 fig = plt.figure(figsize=(12, 8))
@@ -79,14 +82,18 @@ emd.plot_entraining_parcels()
 emd.plot_detrainment_histogram()
 emd.plot_parcel()
 emd.shade_cape()
+emd.shade_cin()
+lcl_p = emd.profile['lcl_pressure']
+lfc_p = emd.profile['lfc_pressure']
 emd.mark_level(lcl_p, color='darkorange')
+emd.mark_level(lfc_p, color='magenta')
 emd.plot_displacement_whiskers()
 emd.plot_barbs(p[::2], u[::2], v[::2])
 
-emd.ax.legend(['$s$', '$h$', '$h_s$'], loc='lower left')
+emd.ax.legend(loc='center left')
 emd.ax.text(0.6, 0.62,
             f'Mixed-layer parcel ({ml_depth.m:.0f} hPa)\nCAPE = {cape.m:.0f} J/kg\n'
-            f'CIN = {cin.m:.0f} J/kg\nLCL = {lcl_p.m:.0f} hPa',
+            f'CIN = {cin.m:.0f} J/kg\nLCL = {lcl_p.m:.0f} hPa\nLFC = {lfc_p.m:.0f} hPa',
             transform=emd.ax.transAxes, va='top', fontsize=10,
             bbox={'facecolor': 'white', 'alpha': 0.8})
 
