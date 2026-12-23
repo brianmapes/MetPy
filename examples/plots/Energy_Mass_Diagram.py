@@ -61,7 +61,8 @@ emd.ax.legend(loc='center left')
 
 ###########################################
 # The full diagram, in one call. The lifted parcel's dry static energy and humidity are
-# mass-weighted means over the lowest 50 hPa (``mixed_layer_depth``), and the diagram finds
+# mass-weighted means over the lowest 50 hPa (``mixed_layer_depth``, the pale green box at
+# the bottom, spanning the range of :math:`h` in that layer), and the diagram finds
 # that parcel's LCL (thin orange line) and LFC (magenta mark) itself, so mixed-layer CAPE
 # and CIN are the matching values to print. The sounding is cut off at its convective top,
 # above which no lower-tropospheric parcel can be buoyant; pass ``ptop`` to show more.

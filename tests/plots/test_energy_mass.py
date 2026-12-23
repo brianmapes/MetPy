@@ -40,6 +40,7 @@ def test_energy_mass_api(sounding):
     emd.plot_relative_humidity_lines()  # Call again to hit removal
     emd.plot_entraining_parcels(ensemble_size=5)
     emd.plot_detrainment_histogram()
+    emd.plot_parcel_source()
     emd.plot_parcel()
     emd.shade_cape()
     emd.shade_cin()
@@ -246,7 +247,7 @@ def test_parcel_line_stops_at_top(sounding):
     with autoclose_figure() as fig:
         emd = EnergyMassDiagram(fig)
         emd.plot_profile(p, t, q, ptop=p[-1])
-        below, subcloud, above = emd.plot_parcel()
+        below, above = emd.plot_parcel()
         # Paths run one level past the last buoyant level, like the entraining parcels
         last_buoyant, end = np.sort(above.get_ydata())[1::-1]
         assert end > p[-1].m
@@ -256,7 +257,6 @@ def test_parcel_line_stops_at_top(sounding):
         assert h <= np.interp(end, p.m[::-1], threshold[::-1])
         assert below.get_ydata().min() == pytest.approx(emd.profile['lcl_pressure'].m)
         assert below.get_color() != above.get_color()
-        assert subcloud.get_linestyle() == ':'
 
 
 def test_parcel_top_cases():
@@ -364,3 +364,15 @@ def test_plot_lcl(sounding):
         line, label = emd.plot_lcl()
         assert line.get_ydata()[0] == pytest.approx(emd.profile['lcl_pressure'].m)
         assert label.get_text() == 'LCL'
+
+
+def test_plot_parcel_source(sounding):
+    """Test that the source box spans the mixed layer and contains the parcel's h."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q, mixed_layer_depth=80 * units.hPa)
+        xy = emd.plot_parcel_source().get_xy()
+        assert xy[:, 1].max() == pytest.approx(p[0].m)
+        assert xy[:, 1].min() == pytest.approx(p[0].m - 80)
+        assert xy[:, 0].min() <= emd.profile['parcel_mse'].m <= xy[:, 0].max()

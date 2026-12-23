@@ -300,9 +300,10 @@ class EnergyMassDiagram:
         r"""Draw the standard energy-mass diagram of a sounding in one call.
 
         This draws the profiles (:meth:`plot_profile`), relative humidity lines, the
-        lifted parcel with a line at its LCL and a mark at its LFC, adiabatic displacement
-        whiskers, and wind barbs if winds are given. With ``entrain=True`` it adds an
-        ensemble of entraining parcels and the distribution of their detrainment levels.
+        lifted parcel and its source layer, a line at its LCL and a mark at its LFC,
+        adiabatic displacement whiskers, and wind barbs if winds are given. With
+        ``entrain=True`` it adds an ensemble of entraining parcels and the distribution of
+        their detrainment levels.
         Buoyancy is left for the eye to judge from where the curves cross, unless
         ``shade_buoyancy=True``. For other combinations, call those methods directly.
 
@@ -348,6 +349,7 @@ class EnergyMassDiagram:
         if entrain:
             self.plot_entraining_parcels(entrainment_rates, parcel_h_std, ensemble_size)
             artists['histogram'] = self.plot_detrainment_histogram()
+        self.plot_parcel_source()
         self.plot_parcel()
         if shade_buoyancy:
             self.shade_cape()
@@ -542,6 +544,7 @@ class EnergyMassDiagram:
             'parcel_subcloud': parcel_subcloud,
             # Index of the first level at or above the top of the mixed layer
             'mixed_layer_top': int(np.argmax(pressure <= pressure[0] - mixed_layer_depth)),
+            'mixed_layer_depth': mixed_layer_depth,
             'lcl_pressure': units.Quantity(lcl_p, 'hPa'),
             'lcl_index': lcl_index,
             'lfc_pressure': None if lfc_p is None else units.Quantity(lfc_p, 'hPa'),
@@ -701,18 +704,16 @@ class EnergyMassDiagram:
         r"""Plot the path of the undilute lifted parcel, up to its top.
 
         The path is the vertical line of constant :math:`h`. It is drawn faintly below the
-        LCL, where the :math:`h` versus :math:`h_s` comparison does not test buoyancy;
-        there, a dotted line shows the parcel's :math:`s_v` (or :math:`s`, if the profile
-        was plotted with ``virtual=False``), to compare with the environment's. Above the
-        LCL the path ends where the parcel stops being buoyant, as in
-        :meth:`plot_entraining_parcels`.
+        LCL, where the :math:`h` versus :math:`h_s` comparison does not test buoyancy.
+        Above the LCL the path ends where the parcel stops being buoyant, as in
+        :meth:`plot_entraining_parcels`. See :meth:`plot_parcel_source` to mark the layer
+        the parcel comes from.
 
         Parameters
         ----------
         parcel_mse : `pint.Quantity`, optional
             Moist static energy of the parcel. Defaults to the mixed-layer parcel computed
-            by :meth:`plot_profile`, which is also the only case that draws the dotted
-            sub-cloud line.
+            by :meth:`plot_profile`.
         below_lcl_alpha : float, optional
             Strength of the path's color below the LCL, relative to above it; the color is
             blended toward white rather than made transparent. Defaults to 0.35.
@@ -726,8 +727,7 @@ class EnergyMassDiagram:
 
         """
         prof = self._require_profile()
-        own_parcel = parcel_mse is None
-        if own_parcel:
+        if parcel_mse is None:
             parcel_mse = prof['parcel_mse']
         p = prof['pressure'].m_as('hPa')
         lcl_p = prof['lcl_pressure'].m_as('hPa')
@@ -743,12 +743,42 @@ class EnergyMassDiagram:
         if below is not None:
             lines += self.ax.plot(*below.T, **{**kwargs, 'color': _faded(kwargs['color'],
                                                                          below_lcl_alpha)})
-            if own_parcel:
-                subcloud, _ = _split_path(prof['parcel_subcloud'].m_as('kJ/kg'), p, lcl_p)
-                lines += self.ax.plot(*subcloud.T, **{**kwargs, 'linestyle': ':'})
         if above is not None:
             lines += self.ax.plot(*above.T, **kwargs)
         return lines
+
+    def plot_parcel_source(self, **kwargs):
+        r"""Mark the mixed layer that the lifted parcel is averaged from.
+
+        Draws a pale box from the lowest level up through ``mixed_layer_depth``, spanning
+        the environment's :math:`h` across that layer. The undilute parcel's :math:`h` is
+        the mass-weighted mean within it.
+
+        Parameters
+        ----------
+        kwargs
+            Other keyword arguments to pass to :meth:`matplotlib.axes.Axes.fill`
+
+        Returns
+        -------
+        matplotlib.patches.Polygon
+            The box
+
+        """
+        prof = self._require_profile()
+        p = prof['pressure'].m_as('hPa')
+        mse = prof['mse'].m_as('kJ/kg')
+        bottom = p[0]
+        top = bottom - prof['mixed_layer_depth'].m_as('hPa')
+        layer = p >= top
+        left = min(mse[layer].min(), np.interp(top, p[::-1], mse[::-1]))
+        right = max(mse[layer].max(), np.interp(top, p[::-1], mse[::-1]))
+        kwargs.setdefault('facecolor', (*PARCEL_GREEN[:3], 0.2))
+        kwargs.setdefault('edgecolor', PARCEL_GREEN)
+        kwargs.setdefault('linewidth', 0.8)
+        kwargs.setdefault('zorder', Line2D.zorder - 0.5)  # Over shading, under lines
+        return self.ax.fill([left, right, right, left], [bottom, bottom, top, top],
+                            **kwargs)[0]
 
     def shade_cape(self, parcel_mse=None, **kwargs):
         r"""Shade where the undilute parcel is buoyant above its LCL.
