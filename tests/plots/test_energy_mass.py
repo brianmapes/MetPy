@@ -301,7 +301,7 @@ def test_plot_sounding(sounding, entrain):
         assert (artists['histogram'] is not None) == entrain
         assert (emd.detrainment_pressures is not None) == entrain
         if entrain:
-            assert emd.detrainment_pressures.size + emd.never_buoyant_count == 1 + 7 * 4
+            assert emd.detrainment_pressures.size + emd.never_buoyant_count == 7 * 5
 
 
 def test_thin_levels():
@@ -348,7 +348,11 @@ def test_entraining_parcel_colors_and_single_undilute(sounding):
         emd.plot_profile(p, t, q)
         rates = np.array([0, 0.5, 2]) / units.km
         detrained = emd.plot_entraining_parcels(rates, ensemble_size=5)
-        assert detrained.size + emd.never_buoyant_count == 1 + 2 * 5
+        # One undilute line is drawn, but all its members count in the histogram
+        assert detrained.size + emd.never_buoyant_count == 3 * 5
+        drawn = sum(len(c.get_segments()) for c in emd.ax.collections[-2:])
+        assert drawn <= 2 * (1 + 2 * 5)
+        assert len(emd.ax.collections[-1].get_segments()) == 1 + 2 * 5
     colors = _rate_colors(np.array([2., 0., 0.5]))
     brightness = [sum(c[:3]) for c in colors]
     assert brightness[1] < brightness[2] < brightness[0]
@@ -367,6 +371,20 @@ def test_detrainment_histogram_never_buoyant_spike(sounding):
         assert spike.get_width() == pytest.approx(50)
         assert spike.get_y() + spike.get_height() / 2 == pytest.approx(
             emd.profile['lcl_pressure'].m)
+
+
+def test_detrainment_histogram_keeps_parcels_near_top(sounding):
+    """Test that parcels detraining above the old fixed bins are counted, not dropped."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q, ptop=p[-1])
+        hist_ax = emd.plot_detrainment_histogram([500, 300, 140] * units.hPa)
+        widths = np.array([patch.get_width() for patch in hist_ax.patches])
+        centers = np.array([patch.get_y() + patch.get_height() / 2
+                            for patch in hist_ax.patches])
+        assert widths.sum() == pytest.approx(100)
+        assert widths[np.argmin(centers)] == pytest.approx(100 / 3)
 
 
 def test_plot_lcl(sounding):

@@ -1139,8 +1139,9 @@ class EnergyMassDiagram:
         :meth:`plot_profile`, offset by :math:`\delta`. The offsets are not a random
         sample: they are ``ensemble_size`` evenly spaced quantiles of a normal
         distribution with standard deviation ``parcel_h_std``, so the ensemble is
-        symmetric and the same every time. Only the mean parcel is lifted without
-        entrainment, as the single vertical line. Each parcel rises undiluted through the
+        symmetric and the same every time. Without entrainment only the mean parcel is
+        drawn, as the single vertical line, but every member counts in the detrainment
+        histogram. Each parcel rises undiluted through the
         mixed layer, then entrains environmental air at a fixed rate :math:`\epsilon` per
         unit height:
 
@@ -1212,7 +1213,13 @@ class EnergyMassDiagram:
         self.never_buoyant_count = 0
         never_tops = []
         for rate, color in zip(rates, rate_colors, strict=True):
-            for offset in offsets if rate > 0 else [0.]:
+            # (offset, draw it, count it). Undilute parcels differ only by a constant, so
+            # draw just their mean, but count every member in the histogram.
+            members = [(offset, True, True) for offset in offsets]
+            if rate == 0:
+                members = [(0., True, False)] + [(offset, False, True)
+                                                 for offset in offsets]
+            for offset, draw, count in members:
                 # Exact solution across each layer, so coarse soundings cannot overshoot
                 retain = np.exp(-rate * dz)
                 parcel = np.empty_like(mse)
@@ -1227,11 +1234,13 @@ class EnergyMassDiagram:
                 top, detrains = _parcel_top(parcel > threshold,
                                             max(start, prof['lcl_index'], 1),
                                             p, MIN_INHIBITION_DEPTH)
-                if detrains:
+                if count and detrains:
                     detrain.append(p[top])
-                else:
+                elif count:
                     self.never_buoyant_count += 1
                     never_tops.append(p[min(top + 1, len(p) - 1)])  # Where its path ends
+                if not draw:
+                    continue
                 path = _freezing_step(parcel[:top + 2] / 1000, p[:top + 2], freezing,
                                       freezing_p, jump / 1000)
                 below, above = _split_path(*path, lcl_p)
@@ -1274,7 +1283,8 @@ class EnergyMassDiagram:
             Where to draw the never-buoyant spike. Defaults to where those parcels' paths
             ended in the last call to :meth:`plot_entraining_parcels`, or else the LCL.
         bins : array-like, optional
-            Pressure bin edges in hPa. Defaults to 20 edges from 1000 to 150 hPa.
+            Pressure bin edges in hPa. Defaults to 21 edges spanning the plotted
+            sounding. Parcels outside the bins are counted in the end bins.
         rect : tuple[float, float, float, float], optional
             Position (left, bottom, width, height) of the panel, in the main axes'
             normalized coordinates. Defaults to a strip just right of the main axes, beyond
@@ -1297,13 +1307,16 @@ class EnergyMassDiagram:
                 never_buoyant = self.never_buoyant_count
         never_buoyant = never_buoyant or 0
         if bins is None:
-            bins = np.linspace(1000, 150, 20)
+            p = (self.profile['pressure'].m_as('hPa') if self.profile is not None
+                 else np.array([1000., 150.]))
+            bins = np.linspace(p[0], p[-1], 21)
         bins = np.sort(_as_magnitude(bins, 'hPa'))
         if rect is None:
             rect = (1.06, 0, 0.15, 1)
 
-        counts, _ = np.histogram(_as_magnitude(detrainment_pressures, 'hPa'), bins=bins)
-        total = max(counts.sum() + never_buoyant, 1)
+        detrained = np.clip(_as_magnitude(detrainment_pressures, 'hPa'), bins[0], bins[-1])
+        counts, _ = np.histogram(detrained, bins=bins)
+        total = max(detrained.size + never_buoyant, 1)
         percent = 100 * counts / total
 
         hist_ax = self.ax.inset_axes(rect, sharey=self.ax)
