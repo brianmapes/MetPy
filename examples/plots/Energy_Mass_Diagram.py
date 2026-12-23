@@ -72,7 +72,9 @@ emd.ax.legend(loc='center left')
 # vertical line is the mean parcel lifted without entrainment. Paths are paler below the
 # LCL, where comparing :math:`h` with :math:`h_s` does not test buoyancy. Each parcel stops
 # where it is no longer buoyant, and the side panel shows where they detrain, with those
-# never buoyant as a spike at the LCL. Also shown are adiabatic displacement whiskers, wind
+# never buoyant as a spike at the LCL. Every parcel's path steps right by :math:`L_f q_c` at
+# the 0 degC level, where up to 1 g/kg of carried condensate (``max_condensate``) freezes,
+# a sharp marker of that level. Also shown are adiabatic displacement whiskers, wind
 # barbs, and a hodograph inset placed with ordinary matplotlib tools. Buoyancy shading and
 # virtual-temperature corrections are available as options, but off by default: the
 # curve crossings tell the story.

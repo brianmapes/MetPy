@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import metpy.calc as mpcalc
-from metpy.constants import Cp_d, g
+from metpy.constants import Cp_d, g, Lf
 from metpy.plots import EnergyMassDiagram
 from metpy.plots.energy_mass import (_convective_top, _gaussian_representatives,
                                      _hydrostatic_height, _parcel_top, _rate_colors,
@@ -207,12 +207,15 @@ def test_virtual_saturation_mse_matches_environment_tv(sounding):
             too_warm = h > prof['smse_virtual']
             hi = np.where(too_warm, mid, hi)
             lo = np.where(too_warm, lo, mid)
-        tv_parcel = mpcalc.virtual_temperature(mid, mpcalc.saturation_mixing_ratio(p, mid))
+        rs = mpcalc.saturation_mixing_ratio(p, mid)
+        rc = prof['condensate']  # Its weight is included in the threshold
+        tv_parcel = mpcalc.virtual_temperature(mid, rs) * (1 + rs) / (1 + rs + rc)
         tv_env = mpcalc.virtual_temperature(t, mpcalc.mixing_ratio_from_specific_humidity(q))
         assert_almost_equal(tv_parcel, tv_env.to('K'), 3)
-        # The vapor virtual effect lowers the threshold, and raises s_v above s
-        assert np.all(prof['smse_virtual'] <= prof['smse'])
+        # s_v exceeds s; the vapor effect lowers the threshold where nothing condenses
         assert np.all(prof['dse_virtual'] >= prof['dse'])
+        dry = prof['condensate'].m == 0
+        assert np.all(prof['smse_virtual'][dry] <= prof['smse'][dry])
 
 
 def test_lcl_matches_mixed_parcel(sounding):
@@ -375,4 +378,46 @@ def test_plot_parcel_source(sounding):
         xy = emd.plot_parcel_source().get_xy()
         assert xy[:, 1].max() == pytest.approx(p[0].m)
         assert xy[:, 1].min() == pytest.approx(p[0].m - 80)
-        assert xy[:, 0].min() <= emd.profile['parcel_mse'].m <= xy[:, 0].max()
+        center = 0.5 * (xy[:, 0].min() + xy[:, 0].max())
+        assert center == pytest.approx(emd.profile['parcel_mse'].m)
+        layer = emd.profile['pressure'].m >= p[0].m - 80
+        assert np.all(xy[:, 0].min() <= emd.profile['mse'].m[layer])
+        assert np.all(emd.profile['mse'].m[layer] <= xy[:, 0].max())
+
+
+def test_freezing_jump(sounding):
+    """Test the h jump of Lf qc at the 0 degC level, and turning it off."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q, ptop=p[-1])
+        prof = emd.profile
+        freezing_p = prof['freezing_pressure']
+        assert_almost_equal(np.interp(freezing_p.m, p.m[::-1], t.m[::-1]), 0, 3)
+        # Plenty condenses by the freezing level here, so the cap applies
+        assert_almost_equal(prof['freezing_jump'], (Lf * units('1 g/kg')).to('kJ/kg'), 6)
+        path = prof['parcel_path'] - prof['parcel_mse']
+        k = prof['freezing_index']
+        assert np.all(path[:k].m == 0)
+        assert_almost_equal(path[k:], np.full(p.size - k, 1) * prof['freezing_jump'])
+        # The drawn path has a horizontal step at the freezing level
+        _, above = emd.plot_parcel()
+        steps = np.isclose(above.get_ydata(), freezing_p.m)
+        assert np.count_nonzero(steps) == 2
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q, ptop=p[-1], max_condensate=0 * units('g/kg'))
+        assert emd.profile['freezing_jump'].m == 0
+
+
+def test_condensate_loading_raises_threshold(sounding):
+    """Test that carrying condensate makes the virtual buoyancy threshold higher."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q, ptop=p[-1], virtual=True)
+        loaded = emd.profile['smse_virtual']
+        emd.plot_profile(p, t, q, ptop=p[-1], virtual=True, max_condensate=0 * units('g/kg'))
+        unloaded = emd.profile['smse_virtual']
+        cloudy = emd.profile['pressure'] < emd.profile['lcl_pressure'] - 100 * units.hPa
+        assert np.all(loaded[cloudy] > unloaded[cloudy])

@@ -25,7 +25,7 @@ from ..calc import (dry_static_energy, mixed_layer, mixing_ratio_from_specific_h
                     moist_static_energy, saturation_mixing_ratio,
                     specific_humidity_from_mixing_ratio, virtual_temperature)
 from ..calc.tools import _delete_masked_points
-from ..constants import Cp_d, g, Lv, Rd
+from ..constants import Cp_d, g, Lf, Lv, Rd
 from ..package_tools import Exporter
 from ..units import is_quantity, units
 
@@ -67,19 +67,24 @@ def _virtual_dry_static_energy(height, temperature, specific_humidity):
     return (Cp_d * tv + g * height).to('kJ/kg')
 
 
-def _virtual_saturation_mse(pressure, temperature, specific_humidity, height):
+def _virtual_saturation_mse(pressure, temperature, specific_humidity, height,
+                            condensate=0):
     """Moist static energy a saturated parcel needs to match the environment's Tv.
 
-    Solves Tv(T*, rs(p, T*)) = Tv_env for T* by Newton iteration, then returns
-    h(T*) = cp T* + g z + Lv qs(p, T*). A saturated parcel is buoyant (vapor virtual effect
-    included, condensate loading ignored) exactly where its h exceeds this.
+    Solves Trho(T*) = Tv_env for T* by Newton iteration, where the parcel's density
+    temperature Trho = T (1 + rs / epsilon) / (1 + rs + rc) includes the weight of its
+    condensate mixing ratio rc, then returns h(T*) = cp T* + g z + Lv qs(p, T*). A saturated
+    parcel carrying that condensate is buoyant exactly where its h exceeds this.
     """
     tv_env = virtual_temperature(
         temperature, mixing_ratio_from_specific_humidity(specific_humidity)).m_as('K')
+    rc = np.asarray(condensate, dtype=float)
 
     def excess(t):
         t = units.Quantity(t, 'K')
-        return virtual_temperature(t, saturation_mixing_ratio(pressure, t)).m_as('K') - tv_env
+        rs = saturation_mixing_ratio(pressure, t).m_as('dimensionless')
+        tv = virtual_temperature(t, rs).m_as('K')
+        return tv * (1 + rs) / (1 + rs + rc) - tv_env
 
     t = temperature.m_as('K').copy()
     for _ in range(8):
@@ -87,6 +92,35 @@ def _virtual_saturation_mse(pressure, temperature, specific_humidity, height):
         t = t - f * 0.01 / (excess(t + 0.01) - f)
     t = units.Quantity(t, 'K')
     return moist_static_energy(height, t, _saturation_specific_humidity(pressure, t))
+
+
+def _saturated_parcel_temperature(mse, height, pressure, first_guess):
+    """Temperature of a saturated parcel with moist static energy ``mse``, by Newton."""
+    target = np.broadcast_to(mse.m_as('J/kg'), pressure.shape)
+
+    def excess(t):
+        t = units.Quantity(t, 'K')
+        return (moist_static_energy(height, t, _saturation_specific_humidity(pressure, t))
+                .m_as('J/kg') - target)
+
+    t = first_guess.m_as('K').copy()
+    for _ in range(10):
+        f = excess(t)
+        t = t - f * 0.01 / (excess(t + 0.01) - f)
+    return units.Quantity(t, 'K')
+
+
+def _freezing_step(energy, pressure, index, step_pressure, jump):
+    """Insert a sharp step of ``jump`` at ``step_pressure``, between levels index-1 and index.
+
+    ``energy`` already includes the jump from ``index`` upward.
+    """
+    if not jump or index is None or not 0 < index < len(energy):
+        return energy, pressure
+    before = np.interp(step_pressure, [pressure[index], pressure[index - 1]],
+                       [energy[index] - jump, energy[index - 1]])
+    return (np.concatenate([energy[:index], [before, before + jump], energy[index:]]),
+            np.concatenate([pressure[:index], [step_pressure] * 2, pressure[index:]]))
 
 
 def _crossing(pressure, values, start):
@@ -295,7 +329,7 @@ class EnergyMassDiagram:
     def plot_sounding(self, pressure, temperature, specific_humidity, height=None, u=None,
                       v=None, *, entrain=True, parcel_h_std=None, ensemble_size=7,
                       entrainment_rates=None, mixed_layer_depth=None, ptop=None,
-                      virtual=False, shade_buoyancy=False, whiskers=True,
+                      max_condensate=None, virtual=False, shade_buoyancy=False, whiskers=True,
                       barb_spacing=None):
         r"""Draw the standard energy-mass diagram of a sounding in one call.
 
@@ -324,7 +358,7 @@ class EnergyMassDiagram:
             Add the entraining parcel ensemble and detrainment histogram. Defaults to True.
         parcel_h_std, ensemble_size, entrainment_rates
             Passed to :meth:`plot_entraining_parcels`
-        mixed_layer_depth, ptop, virtual
+        mixed_layer_depth, ptop, max_condensate, virtual
             Passed to :meth:`plot_profile`
         shade_buoyancy : bool, optional
             Shade the parcel's positive (:meth:`shade_cape`) and negative
@@ -343,7 +377,7 @@ class EnergyMassDiagram:
         """
         artists = self.plot_profile(pressure, temperature, specific_humidity, height,
                                     mixed_layer_depth=mixed_layer_depth, ptop=ptop,
-                                    virtual=virtual)
+                                    max_condensate=max_condensate, virtual=virtual)
         self.plot_relative_humidity_lines()
         artists['histogram'] = None
         if entrain:
@@ -371,8 +405,8 @@ class EnergyMassDiagram:
 
     def plot_profile(self, pressure, temperature, specific_humidity, height=None, *,
                      surface_height=None, mixed_layer_depth=None, ptop=None,
-                     virtual=False, shade_moisture=True, fit_xlim=True, fit_ylim=True,
-                     linewidth=2, **kwargs):
+                     max_condensate=None, virtual=False, shade_moisture=True,
+                     fit_xlim=True, fit_ylim=True, linewidth=2, **kwargs):
         r"""Compute and plot the dry, moist, and saturation moist static energy profiles.
 
         The profile is kept (as the ``profile`` attribute) so that later layers can use it.
@@ -406,10 +440,16 @@ class EnergyMassDiagram:
             :math:`h_s` where :math:`h_s` regains its largest value below that minimum.
             No parcel from the lower troposphere can be buoyant above that level. A
             sounding that ends lower simply ends.
+        max_condensate : `pint.Quantity`, optional
+            Most condensate a rising parcel carries; any more precipitates. At the
+            environment's 0 degC level this condensate freezes, and every parcel's
+            :math:`h` jumps by :math:`L_f q_c`, which marks that level with a sharp step.
+            (Real supercooled water does not freeze all at once.) Zero turns this off.
+            Defaults to 1 g/kg.
         virtual : bool, optional
-            Include the virtual effect of water vapor in parcel buoyancy, and draw the
-            curves that test it: :math:`s_v` (dotted black) and :math:`h_{s,v}` (dotted
-            red). Condensate loading is not included. Defaults to False.
+            Include virtual effects in parcel buoyancy, and draw the curves that test it:
+            :math:`s_v` (dotted black) and :math:`h_{s,v}` (dotted red). Above the LCL these
+            include the weight of the parcel's condensate. Defaults to False.
         shade_moisture : bool, optional
             Shade the latent energy :math:`L_v q` between :math:`s` and :math:`h`.
             Defaults to True.
@@ -438,6 +478,8 @@ class EnergyMassDiagram:
                                          surface_height)
         if mixed_layer_depth is None:
             mixed_layer_depth = units.Quantity(50, 'hPa')
+        if max_condensate is None:
+            max_condensate = units.Quantity(1, 'g/kg')
 
         p = pressure.m_as('hPa')
         if ptop is None:
@@ -454,7 +496,8 @@ class EnergyMassDiagram:
 
         self.profile = prof = self._compute_profile(pressure, temperature,
                                                     specific_humidity, height,
-                                                    mixed_layer_depth, virtual)
+                                                    mixed_layer_depth, virtual,
+                                                    max_condensate)
         prof['plot_top'] = units.Quantity(max(plot_top, 0), 'hPa')
         self._profiles.append(prof)
         if fit_ylim:
@@ -490,7 +533,7 @@ class EnergyMassDiagram:
 
     @staticmethod
     def _compute_profile(pressure, temperature, specific_humidity, height,
-                         mixed_layer_depth, virtual):
+                         mixed_layer_depth, virtual, max_condensate):
         """Compute the environment's energies, and the lifted parcel's LCL and LFC."""
         sat_q = _saturation_specific_humidity(pressure, temperature)
         dse = dry_static_energy(height, temperature)
@@ -509,10 +552,30 @@ class EnergyMassDiagram:
         if lcl_index is None:  # Never saturates within the data
             lcl_index, lcl_p = len(p) - 1, p[-1]
 
+        # Condensate the undilute parcel carries above its LCL, capped at max_condensate;
+        # any more is taken to precipitate out
+        parcel_t_sat = _saturated_parcel_temperature(parcel_mse, height, pressure,
+                                                     temperature)
+        condensate = np.clip(
+            (parcel_q - _saturation_specific_humidity(pressure, parcel_t_sat))
+            .m_as('dimensionless'), 0, max_condensate.m_as('dimensionless'))
+        condensate[p > lcl_p] = 0
+
+        # The condensate freezes at the environment's 0 degC level, raising parcel h
+        freezing_index, freezing_p = _crossing(p, -temperature.m_as('degC'), 0)
+        if freezing_index in (None, 0):  # No freezing level above the surface
+            freezing_index = freezing_p = None
+            jump = units.Quantity(0., 'kJ/kg')
+        else:
+            jump = (Lf * np.interp(freezing_p, p[::-1], condensate[::-1])).to('kJ/kg')
+        above_freezing = (np.arange(len(p)) >= freezing_index if freezing_index is not None
+                          else np.zeros(len(p), dtype=bool))
+        parcel_path = parcel_mse + jump * above_freezing
+
         if virtual:
             dse_virtual = _virtual_dry_static_energy(height, temperature, specific_humidity)
             smse_virtual = _virtual_saturation_mse(pressure, temperature, specific_humidity,
-                                                   height)
+                                                   height, condensate)
             parcel_subcloud = _virtual_dry_static_energy(height, parcel_t,
                                                          np.full(len(p), parcel_q.m))
             subcloud_reference, threshold = dse_virtual, smse_virtual
@@ -521,8 +584,7 @@ class EnergyMassDiagram:
             parcel_subcloud = np.full(len(p), parcel_dse.m_as('kJ/kg')) * units('kJ/kg')
             subcloud_reference, threshold = dse, smse
 
-        lfc_index, lfc_p = _crossing(p, parcel_mse.m_as('kJ/kg') - threshold.m_as('kJ/kg'),
-                                     lcl_index)
+        lfc_index, lfc_p = _crossing(p, (parcel_path - threshold).m_as('kJ/kg'), lcl_index)
         return {
             'pressure': pressure,
             'temperature': temperature,
@@ -539,6 +601,13 @@ class EnergyMassDiagram:
             'subcloud_reference': subcloud_reference,
             'buoyancy_threshold': threshold,
             'parcel_mse': parcel_mse,
+            # The undilute parcel's h at each level, including the freezing jump
+            'parcel_path': parcel_path,
+            'condensate': units.Quantity(condensate, 'kg/kg'),
+            'freezing_pressure': (None if freezing_p is None
+                                  else units.Quantity(freezing_p, 'hPa')),
+            'freezing_index': freezing_index,
+            'freezing_jump': jump,
             'parcel_dse': parcel_dse,
             'parcel_specific_humidity': parcel_q,
             'parcel_subcloud': parcel_subcloud,
@@ -582,7 +651,7 @@ class EnergyMassDiagram:
             visible = prof['pressure'].m_as('hPa') >= top
             lows.append(prof['dse'].m_as('kJ/kg')[visible].min())
             highs.append(max(prof['smse'].m_as('kJ/kg')[visible].max(),
-                             prof['parcel_mse'].m_as('kJ/kg')))
+                             prof['parcel_path'].m_as('kJ/kg').max()))
         left = step * np.floor((min(lows) - pad) / step)
         right = step * np.ceil((max(highs) + pad) / step)
         return self.ax.set_xlim(left, right)
@@ -705,7 +774,9 @@ class EnergyMassDiagram:
 
         The path is the vertical line of constant :math:`h`. It is drawn faintly below the
         LCL, where the :math:`h` versus :math:`h_s` comparison does not test buoyancy.
-        Above the LCL the path ends where the parcel stops being buoyant, as in
+        It steps right at the 0 degC level, where the parcel's condensate freezes (see
+        ``max_condensate`` in :meth:`plot_profile`). Above the LCL the path ends where the
+        parcel stops being buoyant, as in
         :meth:`plot_entraining_parcels`. See :meth:`plot_parcel_source` to mark the layer
         the parcel comes from.
 
@@ -731,11 +802,14 @@ class EnergyMassDiagram:
             parcel_mse = prof['parcel_mse']
         p = prof['pressure'].m_as('hPa')
         lcl_p = prof['lcl_pressure'].m_as('hPa')
-        parcel = np.full_like(p, parcel_mse.m_as('kJ/kg'))
+        jump = prof['freezing_jump'].m_as('kJ/kg')
+        parcel = (parcel_mse - prof['parcel_mse'] + prof['parcel_path']).m_as('kJ/kg')
 
         buoyant = parcel > prof['buoyancy_threshold'].m_as('kJ/kg')
         top, _ = _parcel_top(buoyant, max(prof['lcl_index'], 1))
-        below, above = _split_path(parcel[:top + 2], p[:top + 2], lcl_p)
+        path = _freezing_step(parcel[:top + 2], p[:top + 2], prof['freezing_index'],
+                              _as_magnitude(prof['freezing_pressure'] or 0, 'hPa'), jump)
+        below, above = _split_path(*path, lcl_p)
 
         kwargs.setdefault('color', PARCEL_GREEN)
         kwargs.setdefault('linewidth', 1.5)
@@ -750,9 +824,9 @@ class EnergyMassDiagram:
     def plot_parcel_source(self, **kwargs):
         r"""Mark the mixed layer that the lifted parcel is averaged from.
 
-        Draws a pale box from the lowest level up through ``mixed_layer_depth``, spanning
-        the environment's :math:`h` across that layer. The undilute parcel's :math:`h` is
-        the mass-weighted mean within it.
+        Draws a pale box from the lowest level up through ``mixed_layer_depth``, centered on
+        the undilute parcel's :math:`h` (the layer's mass-weighted mean) and wide enough to
+        hold every value of the environment's :math:`h` in the layer.
 
         Parameters
         ----------
@@ -770,9 +844,10 @@ class EnergyMassDiagram:
         mse = prof['mse'].m_as('kJ/kg')
         bottom = p[0]
         top = bottom - prof['mixed_layer_depth'].m_as('hPa')
-        layer = p >= top
-        left = min(mse[layer].min(), np.interp(top, p[::-1], mse[::-1]))
-        right = max(mse[layer].max(), np.interp(top, p[::-1], mse[::-1]))
+        layer_mse = np.append(mse[p >= top], np.interp(top, p[::-1], mse[::-1]))
+        center = prof['parcel_mse'].m_as('kJ/kg')
+        half_width = np.abs(layer_mse - center).max()
+        left, right = center - half_width, center + half_width
         kwargs.setdefault('facecolor', (*PARCEL_GREEN[:3], 0.2))
         kwargs.setdefault('edgecolor', PARCEL_GREEN)
         kwargs.setdefault('linewidth', 0.8)
@@ -805,7 +880,7 @@ class EnergyMassDiagram:
             parcel_mse = prof['parcel_mse']
         p = prof['pressure'].m_as('hPa')
         threshold = prof['buoyancy_threshold'].m_as('kJ/kg')
-        parcel = np.full_like(threshold, parcel_mse.m_as('kJ/kg'))
+        parcel = (parcel_mse - prof['parcel_mse'] + prof['parcel_path']).m_as('kJ/kg')
         kwargs.setdefault('color', 'green')
         kwargs.setdefault('alpha', 0.3)
         kwargs.setdefault('linewidth', 0)
@@ -856,7 +931,7 @@ class EnergyMassDiagram:
         if prof['lfc_index'] is not None:
             stop = prof['lfc_index']
             threshold = through_lcl(prof['buoyancy_threshold'].m_as('kJ/kg'), stop)
-            parcel = np.full_like(threshold, prof['parcel_mse'].m_as('kJ/kg'))
+            parcel = through_lcl(prof['parcel_path'].m_as('kJ/kg'), stop)
             layer = np.insert(p[k:stop + 1], 0, lcl_p)
             shading.append(self.ax.fill_betweenx(layer, parcel, threshold,
                                                  where=parcel < threshold,
@@ -987,7 +1062,8 @@ class EnergyMassDiagram:
         Above the LCL of the undilute parcel, a parcel detrains at the first level above
         which it is no longer buoyant (:math:`h_p \le h_{s,v}`, or :math:`h_s` without the
         virtual correction). Paths are shaded from dark green (least entrainment) to light
-        green (most), and drawn paler below that LCL, where this test does not apply.
+        green (most), and drawn paler below that LCL, where this test does not apply. All
+        parcels gain the undilute parcel's freezing jump at the 0 degC level.
         Parcels that are never buoyant end just above the LCL; they are counted in the
         ``never_buoyant_count`` attribute.
 
@@ -1036,6 +1112,9 @@ class EnergyMassDiagram:
         mse_layer = 0.5 * (mse[1:] + mse[:-1])
         rates = entrainment_rates.m_as('1/m')
         start = prof['mixed_layer_top']
+        freezing = prof['freezing_index']
+        jump = prof['freezing_jump'].m_as('J/kg')
+        freezing_p = _as_magnitude(prof['freezing_pressure'] or 0, 'hPa')
         offsets = _gaussian_representatives(parcel_h_std.m_as('J/kg'), ensemble_size)
 
         rate_colors = _rate_colors(rates)
@@ -1049,9 +1128,12 @@ class EnergyMassDiagram:
                 retain = np.exp(-rate * dz)
                 parcel = np.empty_like(mse)
                 parcel[:start + 1] = prof['parcel_mse'].m_as('J/kg') + offset
+                if freezing is not None and freezing <= start:
+                    parcel[freezing:start + 1] += jump
                 for k in range(start + 1, len(mse)):
                     parcel[k] = (mse_layer[k - 1]
-                                 + (parcel[k - 1] - mse_layer[k - 1]) * retain[k - 1])
+                                 + (parcel[k - 1] - mse_layer[k - 1]) * retain[k - 1]
+                                 + (jump if k == freezing else 0))
 
                 top, detrains = _parcel_top(parcel > threshold,
                                             max(start, prof['lcl_index'], 1))
@@ -1059,7 +1141,9 @@ class EnergyMassDiagram:
                     detrain.append(p[top])
                 else:
                     self.never_buoyant_count += 1
-                below, above = _split_path(parcel[:top + 2] / 1000, p[:top + 2], lcl_p)
+                path = _freezing_step(parcel[:top + 2] / 1000, p[:top + 2], freezing,
+                                      freezing_p, jump / 1000)
+                below, above = _split_path(*path, lcl_p)
                 if below is not None:
                     below_segments.append(below)
                     below_colors.append(_faded(color, below_lcl_alpha))
