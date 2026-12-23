@@ -139,31 +139,43 @@ def _crossing(pressure, values, start):
     return k, pressure[k - 1] + frac * (pressure[k] - pressure[k - 1])
 
 
-def _parcel_top(buoyant, first):
+def _parcel_top(buoyant, first, pressure=None, min_gap=0):
     """Find where a parcel's path ends, and whether it detrains there.
 
     The top is the first buoyant level at or above ``first`` whose next level up is not
     buoyant. A parcel buoyant to the top of the data ends there; one never buoyant ends at
-    ``first`` and does not detrain.
+    ``first`` and does not detrain. Given ``pressure``, a non-buoyant gap is skipped if the
+    parcel is buoyant again less than ``min_gap`` (in the units of ``pressure``) above its
+    last buoyant level, so noise in finely sampled soundings does not end the path.
     """
-    tops = np.nonzero(buoyant[first:-1] & ~buoyant[first + 1:])[0] + first
-    if tops.size:
-        return tops[0], True
+    start = first
+    while True:
+        tops = np.nonzero(buoyant[start:-1] & ~buoyant[start + 1:])[0] + start
+        if not tops.size:
+            break
+        top = tops[0]
+        again = np.nonzero(buoyant[top + 1:])[0] + top + 1
+        if (pressure is None or not again.size
+                or pressure[top] - pressure[again[0]] >= min_gap):
+            return top, True
+        start = again[0]
     if buoyant[-1]:
         return len(buoyant) - 2, True
     return first, False
 
 
-def _convective_top(smse):
+def _convective_top(smse, mse, margin=0):
     """Find the index of the level above which no lower-tropospheric parcel can rise.
 
-    A parcel's moist static energy is at most the saturation moist static energy where it
-    started, so above the mid-tropospheric minimum of h_s, no parcel from below is buoyant
-    beyond the first level where h_s regains its largest value below that minimum. If the
-    data end first, the top is the last level.
+    No parcel from below the mid-tropospheric minimum of h_s carries more moist static
+    energy than the largest environmental h there, plus ``margin`` (the freezing jump).
+    So no such parcel is buoyant beyond the first level above the minimum where h_s
+    exceeds that value. Using h rather than h_s keeps a superheated surface point from
+    lifting the top into the stratosphere. If the data end first, the top is the last
+    level.
     """
     lowest = int(np.argmin(smse))
-    above = np.nonzero(smse[lowest:] >= smse[:lowest + 1].max())[0]
+    above = np.nonzero(smse[lowest:] >= mse[:lowest + 1].max() + margin)[0]
     return lowest + above[0] if above.size else len(smse) - 1
 
 
@@ -175,6 +187,12 @@ def _rate_colors(rates, darkest=0.95, lightest=0.45):
 
 
 PARCEL_GREEN = colormaps['Greens'](0.95)
+
+# Non-buoyant layers thinner than this (hPa) do not end a parcel's path
+MIN_INHIBITION_DEPTH = 10
+
+# The default plot top is never lower (higher pressure) than this (hPa)
+MIN_DEFAULT_TOP = 500
 
 
 def _thin_levels(pressure, spacing):
@@ -405,7 +423,8 @@ class EnergyMassDiagram:
             p = pressure.m_as('hPa')
             keep = _thin_levels(p, barb_spacing.m_as('hPa'))
             keep = keep[p[keep] >= min(self.ax.get_ylim())]
-            self.plot_barbs(pressure[keep], u[keep], v[keep])
+            self.plot_barbs(pressure[keep], u[keep], v[keep],
+                            plot_units='knots' if hasattr(u, 'units') else None)
         self.ax.legend(loc='center left')
         return artists
 
@@ -443,7 +462,8 @@ class EnergyMassDiagram:
         ptop : `pint.Quantity`, optional
             Top of the plotted sounding; data above it are dropped. Defaults to the
             convective top: the first level above the mid-tropospheric minimum of
-            :math:`h_s` where :math:`h_s` regains its largest value below that minimum.
+            :math:`h_s` where :math:`h_s` exceeds the largest :math:`h` below that
+            minimum, plus the freezing jump, but no lower than 500 hPa.
             No parcel from the lower troposphere can be buoyant above that level. A
             sounding that ends lower simply ends.
         max_condensate : `pint.Quantity`, optional
@@ -489,9 +509,14 @@ class EnergyMassDiagram:
 
         p = pressure.m_as('hPa')
         if ptop is None:
-            top = _convective_top(moist_static_energy(
-                height, temperature, _saturation_specific_humidity(pressure, temperature)
-            ).m_as('kJ/kg'))
+            top = _convective_top(
+                moist_static_energy(height, temperature, _saturation_specific_humidity(
+                    pressure, temperature)).m_as('kJ/kg'),
+                moist_static_energy(height, temperature, specific_humidity).m_as('kJ/kg'),
+                (Lf * max_condensate).m_as('kJ/kg'))
+            # Under a strong trade inversion the convective top is just above it; show
+            # the free troposphere anyway.
+            top = min(max(top, int(np.searchsorted(-p, -MIN_DEFAULT_TOP))), len(p) - 1)
             plot_top = 10 * np.floor(p[top] / 10) - 10
             keep = slice(0, top + 2)
         else:
@@ -812,7 +837,7 @@ class EnergyMassDiagram:
         parcel = (parcel_mse - prof['parcel_mse'] + prof['parcel_path']).m_as('kJ/kg')
 
         buoyant = parcel > prof['buoyancy_threshold'].m_as('kJ/kg')
-        top, _ = _parcel_top(buoyant, max(prof['lcl_index'], 1))
+        top, _ = _parcel_top(buoyant, max(prof['lcl_index'], 1), p, MIN_INHIBITION_DEPTH)
         path = _freezing_step(parcel[:top + 2], p[:top + 2], prof['freezing_index'],
                               _as_magnitude(prof['freezing_pressure'] or 0, 'hPa'), jump)
         below, above = _split_path(*path, lcl_p)
@@ -1053,7 +1078,8 @@ class EnergyMassDiagram:
 
         kwargs.setdefault('colors', colors)
         kwargs.setdefault('linewidths', 3)
-        kwargs.setdefault('label', f'$\\pm${displacement.m_as("hPa"):g} hPa adiabatic')
+        kwargs.setdefault('label', f'$\\pm${displacement.m_as("hPa"):g} hPa adiabatic'
+                          if segments else '_nolegend_')
         return self.ax.add_collection(LineCollection(segments, **kwargs))
 
     def plot_adiabat_ruling(self, dse=None, **kwargs):
@@ -1199,7 +1225,8 @@ class EnergyMassDiagram:
                                  + (jump if k == freezing else 0))
 
                 top, detrains = _parcel_top(parcel > threshold,
-                                            max(start, prof['lcl_index'], 1))
+                                            max(start, prof['lcl_index'], 1),
+                                            p, MIN_INHIBITION_DEPTH)
                 if detrains:
                     detrain.append(p[top])
                 else:

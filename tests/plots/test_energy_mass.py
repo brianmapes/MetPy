@@ -269,6 +269,15 @@ def test_parcel_top_cases():
     assert _parcel_top(np.array([0, 0, 0, 0], dtype=bool), 1) == (1, False)
 
 
+def test_parcel_top_skips_thin_gaps():
+    """Test that a non-buoyant gap thinner than the minimum depth does not end the path."""
+    buoyant = np.array([0, 1, 1, 0, 1, 1, 0, 0], dtype=bool)
+    p = np.array([1000., 900., 895., 890., 885., 800., 700., 600.])
+    assert _parcel_top(buoyant, 1) == (2, True)
+    assert _parcel_top(buoyant, 1, p, 15) == (5, True)
+    assert _parcel_top(buoyant, 1, p, 5) == (2, True)
+
+
 def test_split_path_ends():
     """Test splitting a path when the split lies outside it."""
     h, p = np.array([1., 2., 3.]), np.array([900., 800., 700.])
@@ -302,10 +311,12 @@ def test_thin_levels():
 
 
 def test_convective_top():
-    """Test the convective top: where h_s aloft regains its lower-tropospheric maximum."""
-    smse = np.array([350., 345., 335., 330., 332., 340., 351., 380.])
-    assert _convective_top(smse) == 6
-    assert _convective_top(smse[:5]) == 4  # Sounding ends early
+    """Test the convective top: where h_s aloft exceeds the lower-tropospheric maximum h."""
+    smse = np.array([365., 345., 335., 330., 332., 340., 351., 360., 380.])
+    mse = np.array([348., 340., 325., 320., 318., 320., 322., 325., 330.])
+    assert _convective_top(smse, mse) == 6  # Warm surface h_s does not matter
+    assert _convective_top(smse, mse, 5) == 7  # Room for the freezing jump
+    assert _convective_top(smse[:5], mse[:5]) == 4  # Sounding ends early
 
 
 def test_profile_clipped_to_convective_top(sounding):
@@ -433,6 +444,32 @@ def test_displacement_whiskers_on_smse_only(sounding):
         assert whiskers.get_label() == r'$\pm$10 hPa adiabatic'
         n = len(whiskers.get_segments())
         assert len(emd.plot_displacement_whiskers(all_curves=True).get_segments()) == 3 * n
+
+
+def test_whiskers_outside_data_stay_out_of_legend(sounding):
+    """Test that whiskers with no levels in the data do not break the legend."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        whiskers = emd.plot_displacement_whiskers(units.Quantity([1050.], 'hPa'))
+        assert not whiskers.get_segments()
+        assert whiskers.get_label() == '_nolegend_'
+        emd.ax.legend()
+
+
+def test_default_top_not_below_free_troposphere(sounding):
+    """Test that a trade inversion does not clip the default plot to the boundary layer."""
+    p, t, q = sounding
+    t = t.copy()
+    # Cool moist boundary layer under a 12 K inversion at 900 hPa, dry above
+    t[p > 900 * units.hPa] -= 6 * units.delta_degC
+    t[p <= 900 * units.hPa] += 6 * units.delta_degC
+    q = np.where(p > 900 * units.hPa, q, 0.1 * q)
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        assert emd.profile['pressure'][-1] <= 500 * units.hPa
 
 
 def test_adiabat_ruling_tangent_to_whiskers(sounding):
