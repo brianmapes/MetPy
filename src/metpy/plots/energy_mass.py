@@ -13,6 +13,7 @@ The design descends from the ``MSEplots`` package of Wei-Ming Tsai and Brian Map
 (https://github.com/weiming9115/MSEplots).
 """
 
+from matplotlib import colormaps
 from matplotlib.collections import LineCollection
 import matplotlib.colors as mcolors
 from matplotlib.lines import Line2D
@@ -117,6 +118,29 @@ def _parcel_top(buoyant, first):
     if buoyant[-1]:
         return len(buoyant) - 2, True
     return first, False
+
+
+def _convective_top(smse):
+    """Find the index of the level above which no lower-tropospheric parcel can rise.
+
+    A parcel's moist static energy is at most the saturation moist static energy where it
+    started, so above the mid-tropospheric minimum of h_s, no parcel from below is buoyant
+    beyond the first level where h_s regains its largest value below that minimum. If the
+    data end first, the top is the last level.
+    """
+    lowest = int(np.argmin(smse))
+    above = np.nonzero(smse[lowest:] >= smse[:lowest + 1].max())[0]
+    return lowest + above[0] if above.size else len(smse) - 1
+
+
+def _rate_colors(rates, darkest=0.95, lightest=0.45):
+    """Greens from dark (smallest rate) to light (largest rate)."""
+    rank = np.argsort(np.argsort(rates))
+    shade = np.linspace(darkest, lightest, len(rates)) if len(rates) > 1 else [darkest]
+    return [colormaps['Greens'](shade[r]) for r in rank]
+
+
+PARCEL_GREEN = colormaps['Greens'](0.95)
 
 
 def _thin_levels(pressure, spacing):
@@ -229,7 +253,7 @@ class EnergyMassDiagram:
         # Placeholder energy range until a profile is plotted; see fit_energy_limits()
         self.ax.set_xlim(280, 390)
         self.ax.set_ylim(1030, 100)
-        self.ax.set_xlabel(r'Specific static energy $s$, $s_v$, $h$, $h_s$ (kJ kg$^{-1}$)')
+        self.ax.set_xlabel(r'Specific static energy $s$, $h$, $h_s$ (kJ kg$^{-1}$)')
         self.ax.set_ylabel('Pressure (hPa)')
         self.ax.grid(True, alpha=0.3)
 
@@ -237,6 +261,7 @@ class EnergyMassDiagram:
         self._profiles = []
         self.relative_humidity_lines = None
         self.detrainment_pressures = None
+        self.never_buoyant_count = 0
 
     def _require_profile(self):
         if self.profile is None:
@@ -269,16 +294,17 @@ class EnergyMassDiagram:
 
     def plot_sounding(self, pressure, temperature, specific_humidity, height=None, u=None,
                       v=None, *, entrain=True, parcel_h_std=None, ensemble_size=7,
-                      entrainment_rates=None, mixed_layer_depth=None, virtual=True,
-                      whiskers=True, barb_spacing=None):
+                      entrainment_rates=None, mixed_layer_depth=None, ptop=None,
+                      virtual=False, shade_buoyancy=False, whiskers=True,
+                      barb_spacing=None):
         r"""Draw the standard energy-mass diagram of a sounding in one call.
 
         This draws the profiles (:meth:`plot_profile`), relative humidity lines, the
-        lifted parcel with its positive and negative buoyancy shaded and its LCL (orange)
-        and LFC (magenta) marked, adiabatic displacement whiskers, and wind barbs if winds
-        are given. With ``entrain=True`` it adds an ensemble of entraining parcels and the
-        distribution of their detrainment levels. For other combinations, call those
-        methods directly.
+        lifted parcel with a line at its LCL and a mark at its LFC, adiabatic displacement
+        whiskers, and wind barbs if winds are given. With ``entrain=True`` it adds an
+        ensemble of entraining parcels and the distribution of their detrainment levels.
+        Buoyancy is left for the eye to judge from where the curves cross, unless
+        ``shade_buoyancy=True``. For other combinations, call those methods directly.
 
         Parameters
         ----------
@@ -297,8 +323,11 @@ class EnergyMassDiagram:
             Add the entraining parcel ensemble and detrainment histogram. Defaults to True.
         parcel_h_std, ensemble_size, entrainment_rates
             Passed to :meth:`plot_entraining_parcels`
-        mixed_layer_depth, virtual
+        mixed_layer_depth, ptop, virtual
             Passed to :meth:`plot_profile`
+        shade_buoyancy : bool, optional
+            Shade the parcel's positive (:meth:`shade_cape`) and negative
+            (:meth:`shade_cin`) buoyancy. Defaults to False.
         whiskers : bool, optional
             Draw adiabatic displacement whiskers. Defaults to True.
         barb_spacing : `pint.Quantity`, optional
@@ -312,16 +341,18 @@ class EnergyMassDiagram:
 
         """
         artists = self.plot_profile(pressure, temperature, specific_humidity, height,
-                                    mixed_layer_depth=mixed_layer_depth, virtual=virtual)
+                                    mixed_layer_depth=mixed_layer_depth, ptop=ptop,
+                                    virtual=virtual)
         self.plot_relative_humidity_lines()
         artists['histogram'] = None
         if entrain:
             self.plot_entraining_parcels(entrainment_rates, parcel_h_std, ensemble_size)
             artists['histogram'] = self.plot_detrainment_histogram()
         self.plot_parcel()
-        self.shade_cape()
-        self.shade_cin()
-        self.mark_level(self.profile['lcl_pressure'], color='darkorange')
+        if shade_buoyancy:
+            self.shade_cape()
+            self.shade_cin()
+        self.plot_lcl()
         if self.profile['lfc_pressure'] is not None:
             self.mark_level(self.profile['lfc_pressure'], color='magenta')
         if whiskers:
@@ -329,20 +360,26 @@ class EnergyMassDiagram:
         if u is not None and v is not None:
             if barb_spacing is None:
                 barb_spacing = units.Quantity(50, 'hPa')
-            keep = _thin_levels(pressure.m_as('hPa'), barb_spacing.m_as('hPa'))
+            p = pressure.m_as('hPa')
+            keep = _thin_levels(p, barb_spacing.m_as('hPa'))
+            keep = keep[p[keep] >= min(self.ax.get_ylim())]
             self.plot_barbs(pressure[keep], u[keep], v[keep])
         self.ax.legend(loc='center left')
         return artists
 
     def plot_profile(self, pressure, temperature, specific_humidity, height=None, *,
-                     surface_height=None, mixed_layer_depth=None, virtual=True,
-                     shade_moisture=True, fit_xlim=True, linewidth=2, **kwargs):
+                     surface_height=None, mixed_layer_depth=None, ptop=None,
+                     virtual=False, shade_moisture=True, fit_xlim=True, fit_ylim=True,
+                     linewidth=2, **kwargs):
         r"""Compute and plot the dry, moist, and saturation moist static energy profiles.
 
         The profile is kept (as the ``profile`` attribute) so that later layers can use it.
         It includes the lifted parcel, whose :math:`s` and :math:`q` (so also :math:`h`)
         are mass-weighted means over the lowest ``mixed_layer_depth``, and that parcel's
         lifting condensation level (LCL) and level of free convection (LFC).
+
+        By default the sounding is cut off at its convective top (see ``ptop``), so that
+        stratospheric values do not stretch the energy axis.
 
         Parameters
         ----------
@@ -361,16 +398,25 @@ class EnergyMassDiagram:
         mixed_layer_depth : `pint.Quantity`, optional
             Depth of the surface layer averaged to make the lifted parcel. Defaults to
             50 hPa.
+        ptop : `pint.Quantity`, optional
+            Top of the plotted sounding; data above it are dropped. Defaults to the
+            convective top: the first level above the mid-tropospheric minimum of
+            :math:`h_s` where :math:`h_s` regains its largest value below that minimum.
+            No parcel from the lower troposphere can be buoyant above that level. A
+            sounding that ends lower simply ends.
         virtual : bool, optional
             Include the virtual effect of water vapor in parcel buoyancy, and draw the
             curves that test it: :math:`s_v` (dotted black) and :math:`h_{s,v}` (dotted
-            red). Condensate loading is not included. Defaults to True.
+            red). Condensate loading is not included. Defaults to False.
         shade_moisture : bool, optional
             Shade the latent energy :math:`L_v q` between :math:`s` and :math:`h`.
             Defaults to True.
         fit_xlim : bool, optional
             Fit the energy axis to the profiles plotted so far, with
             :meth:`fit_energy_limits`. Defaults to True.
+        fit_ylim : bool, optional
+            Fit the pressure axis to the surface and top of the profiles plotted so far.
+            Defaults to True.
         linewidth : float, optional
             Width of the three profile lines. Defaults to 2.
         kwargs
@@ -391,10 +437,31 @@ class EnergyMassDiagram:
         if mixed_layer_depth is None:
             mixed_layer_depth = units.Quantity(50, 'hPa')
 
+        p = pressure.m_as('hPa')
+        if ptop is None:
+            top = _convective_top(moist_static_energy(
+                height, temperature, _saturation_specific_humidity(pressure, temperature)
+            ).m_as('kJ/kg'))
+            plot_top = 10 * np.floor(p[top] / 10) - 10
+            keep = slice(0, top + 2)
+        else:
+            plot_top = ptop.m_as('hPa')
+            keep = p >= plot_top
+        pressure, temperature = pressure[keep], temperature[keep]
+        specific_humidity, height = specific_humidity[keep], height[keep]
+
         self.profile = prof = self._compute_profile(pressure, temperature,
                                                     specific_humidity, height,
                                                     mixed_layer_depth, virtual)
+        prof['plot_top'] = units.Quantity(max(plot_top, 0), 'hPa')
         self._profiles.append(prof)
+        if fit_ylim:
+            bottom = max(other['pressure'][0].m_as('hPa') for other in self._profiles)
+            top = min(other['plot_top'].m_as('hPa') for other in self._profiles)
+            self.ax.set_ylim(10 * np.ceil(bottom / 10) + 10, top)
+        if virtual:
+            self.ax.set_xlabel(r'Specific static energy $s$, $s_v$, $h$, $h_s$ '
+                               r'(kJ kg$^{-1}$)')
 
         kwargs.setdefault('linewidth', linewidth)
         thin = {**kwargs, 'linewidth': 0.6 * kwargs['linewidth']}
@@ -670,7 +737,7 @@ class EnergyMassDiagram:
         top, _ = _parcel_top(buoyant, max(prof['lcl_index'], 1))
         below, above = _split_path(parcel[:top + 2], p[:top + 2], lcl_p)
 
-        kwargs.setdefault('color', 'g')
+        kwargs.setdefault('color', PARCEL_GREEN)
         kwargs.setdefault('linewidth', 1.5)
         lines = []
         if below is not None:
@@ -766,6 +833,29 @@ class EnergyMassDiagram:
                                                  interpolate=True, **kwargs))
         return shading
 
+    def plot_lcl(self, **kwargs):
+        r"""Draw a thin horizontal line across the diagram at the lifted parcel's LCL.
+
+        Parameters
+        ----------
+        kwargs
+            Other keyword arguments to pass to :meth:`matplotlib.axes.Axes.axhline`
+
+        Returns
+        -------
+        tuple[matplotlib.lines.Line2D, matplotlib.text.Text]
+            The line and its label
+
+        """
+        prof = self._require_profile()
+        lcl_p = prof['lcl_pressure'].m_as('hPa')
+        kwargs.setdefault('color', 'darkorange')
+        kwargs.setdefault('linewidth', 0.8)
+        line = self.ax.axhline(lcl_p, **kwargs)
+        label = self.ax.text(0.005, lcl_p, 'LCL', transform=self.ax.get_yaxis_transform(),
+                             va='bottom', fontsize=8, color=kwargs['color'])
+        return line, label
+
     def mark_level(self, level, width=None, **kwargs):
         r"""Mark a pressure level (such as the LCL or LFC) with a short bar on :math:`h_s`.
 
@@ -826,7 +916,7 @@ class EnergyMassDiagram:
 
         p = prof['pressure']
         segments, colors = [], []
-        for level in levels:
+        for level in levels[(levels <= p[0]) & (levels >= p[-1])]:
             i = np.argmin(np.abs(p - level))
             temperature = prof['temperature'][i].to('K')
             density = p[i] / (Rd * temperature)
@@ -857,16 +947,19 @@ class EnergyMassDiagram:
         :meth:`plot_profile`, offset by :math:`\delta`. The offsets are not a random
         sample: they are ``ensemble_size`` evenly spaced quantiles of a normal
         distribution with standard deviation ``parcel_h_std``, so the ensemble is
-        symmetric and the same every time. Each parcel rises undiluted through the mixed
-        layer, then entrains environmental air at a fixed rate :math:`\epsilon` per unit
-        height:
+        symmetric and the same every time. Only the mean parcel is lifted without
+        entrainment, as the single vertical line. Each parcel rises undiluted through the
+        mixed layer, then entrains environmental air at a fixed rate :math:`\epsilon` per
+        unit height:
 
         .. math:: \frac{dh_p}{dz} = -\epsilon \left( h_p - h \right)
 
         Above the LCL of the undilute parcel, a parcel detrains at the first level above
         which it is no longer buoyant (:math:`h_p \le h_{s,v}`, or :math:`h_s` without the
-        virtual correction). Paths are drawn faintly below that LCL, where this test does
-        not apply.
+        virtual correction). Paths are shaded from dark green (least entrainment) to light
+        green (most), and drawn paler below that LCL, where this test does not apply.
+        Parcels that are never buoyant end just above the LCL; they are counted in the
+        ``never_buoyant_count`` attribute.
 
         Parameters
         ----------
@@ -884,7 +977,8 @@ class EnergyMassDiagram:
             blended toward white rather than made transparent, so that overlapping paths
             stay pale. Defaults to 0.35.
         kwargs
-            Other keyword arguments to pass to :class:`matplotlib.collections.LineCollection`
+            Other keyword arguments to pass to :class:`matplotlib.collections.LineCollection`.
+            Passing ``colors`` overrides the shading by entrainment rate.
 
         Returns
         -------
@@ -914,9 +1008,13 @@ class EnergyMassDiagram:
         start = prof['mixed_layer_top']
         offsets = _gaussian_representatives(parcel_h_std.m_as('J/kg'), ensemble_size)
 
+        rate_colors = _rate_colors(rates)
+
         segments, below_segments, detrain = [], [], []
-        for offset in offsets:
-            for rate in rates:
+        colors, below_colors = [], []
+        self.never_buoyant_count = 0
+        for rate, color in zip(rates, rate_colors, strict=True):
+            for offset in offsets if rate > 0 else [0.]:
                 # Exact solution across each layer, so coarse soundings cannot overshoot
                 retain = np.exp(-rate * dz)
                 parcel = np.empty_like(mse)
@@ -929,27 +1027,41 @@ class EnergyMassDiagram:
                                             max(start, prof['lcl_index'], 1))
                 if detrains:
                     detrain.append(p[top])
+                else:
+                    self.never_buoyant_count += 1
                 below, above = _split_path(parcel[:top + 2] / 1000, p[:top + 2], lcl_p)
-                for part, parts in ((below, below_segments), (above, segments)):
-                    if part is not None:
-                        parts.append(part)
+                if below is not None:
+                    below_segments.append(below)
+                    below_colors.append(_faded(color, below_lcl_alpha))
+                if above is not None:
+                    segments.append(above)
+                    colors.append(color)
 
-        kwargs.setdefault('colors', 'g')
-        kwargs.setdefault('linewidths', 0.6)
-        faded = {**kwargs, 'colors': _faded(kwargs['colors'], below_lcl_alpha)}
-        self.ax.add_collection(LineCollection(below_segments, **faded))
-        self.ax.add_collection(LineCollection(segments, **kwargs))
+        kwargs.setdefault('linewidths', 0.8)
+        if 'colors' in kwargs:
+            below_colors = _faded(kwargs['colors'], below_lcl_alpha)
+            colors = kwargs.pop('colors')
+        self.ax.add_collection(LineCollection(below_segments, colors=below_colors,
+                                              **kwargs))
+        self.ax.add_collection(LineCollection(segments, colors=colors, **kwargs))
         self.detrainment_pressures = units.Quantity(np.array(detrain), 'hPa')
         return self.detrainment_pressures
 
     def plot_detrainment_histogram(self, detrainment_pressures=None, bins=None, rect=None,
-                                   **kwargs):
+                                   never_buoyant=None, **kwargs):
         r"""Add a side panel showing the distribution of parcel detrainment levels.
+
+        Percentages are of all parcels. Parcels that were never buoyant appear as a thin
+        dark spike at the LCL, where they end.
 
         Parameters
         ----------
         detrainment_pressures : `pint.Quantity`, optional
             Defaults to those found by the last call to :meth:`plot_entraining_parcels`.
+        never_buoyant : int, optional
+            Number of parcels that were never buoyant. Defaults to the count from the last
+            call to :meth:`plot_entraining_parcels` when ``detrainment_pressures`` is not
+            given, and to 0 otherwise.
         bins : array-like, optional
             Pressure bin edges in hPa. Defaults to 20 edges from 1000 to 150 hPa.
         rect : tuple[float, float, float, float], optional
@@ -970,6 +1082,9 @@ class EnergyMassDiagram:
                 raise ValueError('Call plot_entraining_parcels() first, or pass '
                                  'detrainment_pressures.')
             detrainment_pressures = self.detrainment_pressures
+            if never_buoyant is None:
+                never_buoyant = self.never_buoyant_count
+        never_buoyant = never_buoyant or 0
         if bins is None:
             bins = np.linspace(1000, 150, 20)
         bins = np.sort(_as_magnitude(bins, 'hPa'))
@@ -977,7 +1092,8 @@ class EnergyMassDiagram:
             rect = (1.06, 0, 0.15, 1)
 
         counts, _ = np.histogram(_as_magnitude(detrainment_pressures, 'hPa'), bins=bins)
-        percent = 100 * counts / max(counts.sum(), 1)
+        total = max(counts.sum() + never_buoyant, 1)
+        percent = 100 * counts / total
 
         hist_ax = self.ax.inset_axes(rect, sharey=self.ax)
         kwargs.setdefault('color', 'lightgrey')
@@ -985,6 +1101,12 @@ class EnergyMassDiagram:
         hist_ax.barh(0.5 * (bins[1:] + bins[:-1]), percent, height=np.diff(bins), **kwargs)
         hist_ax.set_xscale('function', functions=(lambda x: np.sqrt(np.clip(x, 0, None)),
                                                   np.square))
+        if never_buoyant and self.profile is not None:
+            lcl_p = self.profile['lcl_pressure'].m_as('hPa')
+            hist_ax.barh(lcl_p, 100 * never_buoyant / total, height=4, color='dimgrey',
+                         linewidth=0)
+            hist_ax.text(100 * never_buoyant / total, lcl_p, ' never\n buoyant',
+                         va='center', fontsize=7, color='dimgrey')
         hist_ax.set_xlim(0, 100)
         hist_ax.set_xticks([0, 10, 40, 100])
         hist_ax.set_xlabel('Detrainment (%)')

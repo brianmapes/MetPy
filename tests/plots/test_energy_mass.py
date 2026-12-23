@@ -10,8 +10,9 @@ import pytest
 import metpy.calc as mpcalc
 from metpy.constants import Cp_d, g
 from metpy.plots import EnergyMassDiagram
-from metpy.plots.energy_mass import (_gaussian_representatives, _hydrostatic_height,
-                                     _parcel_top, _split_path, _thin_levels)
+from metpy.plots.energy_mass import (_convective_top, _gaussian_representatives,
+                                     _hydrostatic_height, _parcel_top, _rate_colors,
+                                     _split_path, _thin_levels)
 from metpy.testing import assert_almost_equal, autoclose_figure
 from metpy.units import units
 
@@ -193,7 +194,7 @@ def test_virtual_saturation_mse_matches_environment_tv(sounding):
     p, t, q = sounding
     with autoclose_figure() as fig:
         emd = EnergyMassDiagram(fig)
-        emd.plot_profile(p, t, q)
+        emd.plot_profile(p, t, q, virtual=True, ptop=p[-1])
         prof = emd.profile
         # Invert h_sv for temperature: cp T + g z + Lv qs(T) = h_sv, by bisection
         lo, hi = (t - 10 * units.delta_degC).to('K'), (t + 10 * units.delta_degC).to('K')
@@ -244,7 +245,7 @@ def test_parcel_line_stops_at_top(sounding):
     t = t + np.interp(p.m, [150, 300, 400, 1000], [12, 12, 0, 0]) * units.delta_degC
     with autoclose_figure() as fig:
         emd = EnergyMassDiagram(fig)
-        emd.plot_profile(p, t, q)
+        emd.plot_profile(p, t, q, ptop=p[-1])
         below, subcloud, above = emd.plot_parcel()
         # Paths run one level past the last buoyant level, like the entraining parcels
         last_buoyant, end = np.sort(above.get_ydata())[1::-1]
@@ -288,10 +289,78 @@ def test_plot_sounding(sounding, entrain):
         assert (artists['histogram'] is not None) == entrain
         assert (emd.detrainment_pressures is not None) == entrain
         if entrain:
-            assert emd.detrainment_pressures.size <= 7 * 5
+            assert emd.detrainment_pressures.size + emd.never_buoyant_count == 1 + 7 * 4
 
 
 def test_thin_levels():
     """Test barb thinning by pressure interval."""
     p = np.array([1000., 990., 970., 950., 940., 900.])
     assert list(_thin_levels(p, 25)) == [0, 2, 4, 5]
+
+
+def test_convective_top():
+    """Test the convective top: where h_s aloft regains its lower-tropospheric maximum."""
+    smse = np.array([350., 345., 335., 330., 332., 340., 351., 380.])
+    assert _convective_top(smse) == 6
+    assert _convective_top(smse[:5]) == 4  # Sounding ends early
+
+
+def test_profile_clipped_to_convective_top(sounding):
+    """Test that the default top drops the stratosphere and ptop overrides it."""
+    p, t, q = sounding
+    # Add a stratosphere: warming with height above 200 hPa
+    p_deep = np.concatenate([p.m, [130, 110, 90, 70, 50]]) * units.hPa
+    t_deep = np.concatenate([t.m, t.m[-1] + np.array([4, 10, 18, 28, 40])]) * units.degC
+    q_deep = np.concatenate([q.m, np.full(5, q.m[-1])]) * units('kg/kg')
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p_deep, t_deep, q_deep)
+        assert emd.profile['pressure'][-1] > 50 * units.hPa
+        smse = emd.profile['smse'].m_as('kJ/kg')
+        assert min(emd.ax.get_ylim()) < emd.profile['pressure'][-2].m
+        assert emd.ax.get_xlim()[1] < smse.max() + 15
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p_deep, t_deep, q_deep, ptop=50 * units.hPa)
+        assert min(emd.ax.get_ylim()) == 50
+        assert emd.ax.get_xlim()[1] >= emd.profile['smse'].m_as('kJ/kg').max()
+
+
+def test_entraining_parcel_colors_and_single_undilute(sounding):
+    """Test that only the mean parcel is undilute, and colors go dark to light by rate."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        rates = np.array([0, 0.5, 2]) / units.km
+        detrained = emd.plot_entraining_parcels(rates, ensemble_size=5)
+        assert detrained.size + emd.never_buoyant_count == 1 + 2 * 5
+    colors = _rate_colors(np.array([2., 0., 0.5]))
+    brightness = [sum(c[:3]) for c in colors]
+    assert brightness[1] < brightness[2] < brightness[0]
+
+
+def test_detrainment_histogram_never_buoyant_spike(sounding):
+    """Test that never-buoyant parcels make a spike at the LCL, in percent of all."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        hist_ax = emd.plot_detrainment_histogram([500, 300] * units.hPa, never_buoyant=2)
+        widths = [patch.get_width() for patch in hist_ax.patches]
+        assert sum(widths) == pytest.approx(100)
+        spike = hist_ax.patches[-1]
+        assert spike.get_width() == pytest.approx(50)
+        assert spike.get_y() + spike.get_height() / 2 == pytest.approx(
+            emd.profile['lcl_pressure'].m)
+
+
+def test_plot_lcl(sounding):
+    """Test the LCL line."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        line, label = emd.plot_lcl()
+        assert line.get_ydata()[0] == pytest.approx(emd.profile['lcl_pressure'].m)
+        assert label.get_text() == 'LCL'

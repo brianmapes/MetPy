@@ -55,21 +55,26 @@ fig = plt.figure(figsize=(10, 8))
 emd = EnergyMassDiagram(fig)
 emd.plot_profile(p, T, q, z)
 emd.plot_relative_humidity_lines()
-emd.plot_barbs(p, u, v)
+shown = p >= emd.profile['pressure'][-1]  # Levels kept below the sounding's plotted top
+emd.plot_barbs(p[shown][::3], u[shown][::3], v[shown][::3])
 emd.ax.legend(loc='center left')
 
 ###########################################
-# The full diagram. The lifted parcel's dry static energy and humidity are mass-weighted
-# means over the lowest 50 hPa (set ``mixed_layer_depth`` in
-# `~metpy.plots.EnergyMassDiagram.plot_profile` to change that), and the diagram finds that
-# parcel's LCL and LFC itself, so mixed-layer CAPE and CIN are the matching values to print.
-# Below the LCL the parcel path is faint, and buoyancy is judged by virtual dry static
-# energy :math:`s_v` (dotted): the parcel's dotted green line against the environment's
-# dotted black. Above it, buoyancy is judged by :math:`h` against :math:`h_{s,v}` (dotted
-# red). Negative buoyancy below the LFC is shaded purple, positive green. Also shown are
-# adiabatic displacement whiskers, an ensemble of entraining parcels with the distribution
-# of their detrainment levels, wind barbs, and a hodograph inset placed with ordinary
-# matplotlib tools.
+# The full diagram, in one call. The lifted parcel's dry static energy and humidity are
+# mass-weighted means over the lowest 50 hPa (``mixed_layer_depth``), and the diagram finds
+# that parcel's LCL (thin orange line) and LFC (magenta mark) itself, so mixed-layer CAPE
+# and CIN are the matching values to print. The sounding is cut off at its convective top,
+# above which no lower-tropospheric parcel can be buoyant; pass ``ptop`` to show more.
+#
+# With ``entrain=True``, 7 parcels of varied starting energy (``parcel_h_std``) each
+# entrain at 4 rates, shaded from dark green (0.25 /km) to light green (2 /km); the single
+# vertical line is the mean parcel lifted without entrainment. Paths are paler below the
+# LCL, where comparing :math:`h` with :math:`h_s` does not test buoyancy. Each parcel stops
+# where it is no longer buoyant, and the side panel shows where they detrain, with those
+# never buoyant as a spike at the LCL. Also shown are adiabatic displacement whiskers, wind
+# barbs, and a hodograph inset placed with ordinary matplotlib tools. Buoyancy shading and
+# virtual-temperature corrections are available as options, but off by default: the
+# curve crossings tell the story.
 
 cape, cin = mpcalc.mixed_layer_cape_cin(p, T, Td, depth=50 * units.hPa)
 
