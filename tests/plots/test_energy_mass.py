@@ -11,7 +11,7 @@ import metpy.calc as mpcalc
 from metpy.constants import Cp_d, g
 from metpy.plots import EnergyMassDiagram
 from metpy.plots.energy_mass import (_gaussian_representatives, _hydrostatic_height,
-                                     _parcel_top, _split_path)
+                                     _parcel_top, _split_path, _thin_levels)
 from metpy.testing import assert_almost_equal, autoclose_figure
 from metpy.units import units
 
@@ -124,7 +124,7 @@ def test_entraining_parcels_symmetric_and_repeatable(sounding):
         second = emd.plot_entraining_parcels(rates, ensemble_size=3)
         assert_almost_equal(first, second)
         # With no spread, the undilute parcel detrains highest (lowest pressure)
-        tops = emd.plot_entraining_parcels(rates, surface_mse_spread=0 * units('J/kg'),
+        tops = emd.plot_entraining_parcels(rates, parcel_h_std=0 * units('J/kg'),
                                            ensemble_size=1)
         assert tops[0] == tops.min()
 
@@ -144,7 +144,7 @@ def test_entraining_parcels_coarse_sounding_no_overshoot(sounding):
         emd = EnergyMassDiagram(fig)
         emd.plot_profile(p[::6], t[::6], q[::6])
         emd.plot_entraining_parcels(np.array([3.]) / units.km,
-                                    surface_mse_spread=0 * units('J/kg'), ensemble_size=1)
+                                    parcel_h_std=0 * units('J/kg'), ensemble_size=1)
         h = emd.ax.collections[-1].get_segments()[0][:, 0]
         mse = emd.profile['mse'].m_as('kJ/kg')[:len(h)]
         assert np.all(h >= mse.min() - 1e-9)
@@ -275,3 +275,23 @@ def test_split_path_ends():
     below, above = _split_path(h, p, 850.)
     assert_almost_equal(below[-1], [1.5, 850.])
     assert_almost_equal(above[0], [1.5, 850.])
+
+
+@pytest.mark.parametrize('entrain', [True, False])
+def test_plot_sounding(sounding, entrain):
+    """Test the one-call diagram, with and without entraining parcels."""
+    p, t, q = sounding
+    wind = np.linspace(0, 20, p.size) * units('m/s')
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        artists = emd.plot_sounding(p, t, q, u=wind, v=wind, entrain=entrain)
+        assert (artists['histogram'] is not None) == entrain
+        assert (emd.detrainment_pressures is not None) == entrain
+        if entrain:
+            assert emd.detrainment_pressures.size <= 7 * 5
+
+
+def test_thin_levels():
+    """Test barb thinning by pressure interval."""
+    p = np.array([1000., 990., 970., 950., 940., 900.])
+    assert list(_thin_levels(p, 25)) == [0, 2, 4, 5]

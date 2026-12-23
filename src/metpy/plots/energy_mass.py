@@ -119,6 +119,15 @@ def _parcel_top(buoyant, first):
     return first, False
 
 
+def _thin_levels(pressure, spacing):
+    """Choose levels, from the first upward, at least ``spacing`` apart in pressure."""
+    keep = [0]
+    for i in range(1, len(pressure)):
+        if pressure[keep[-1]] - pressure[i] >= spacing:
+            keep.append(i)
+    return np.array(keep)
+
+
 def _faded(color, fraction):
     """Blend ``color`` toward white, keeping ``fraction`` of it; opaque, so no stacking."""
     rgb = np.array(mcolors.to_rgb(color))
@@ -257,6 +266,73 @@ class EnergyMassDiagram:
         energy, pressure = _delete_masked_points(energy, pressure)
         return self.ax.plot(_as_magnitude(energy, 'kJ/kg'), _as_magnitude(pressure, 'hPa'),
                             *args, **kwargs)
+
+    def plot_sounding(self, pressure, temperature, specific_humidity, height=None, u=None,
+                      v=None, *, entrain=True, parcel_h_std=None, ensemble_size=7,
+                      entrainment_rates=None, mixed_layer_depth=None, virtual=True,
+                      whiskers=True, barb_spacing=None):
+        r"""Draw the standard energy-mass diagram of a sounding in one call.
+
+        This draws the profiles (:meth:`plot_profile`), relative humidity lines, the
+        lifted parcel with its positive and negative buoyancy shaded and its LCL (orange)
+        and LFC (magenta) marked, adiabatic displacement whiskers, and wind barbs if winds
+        are given. With ``entrain=True`` it adds an ensemble of entraining parcels and the
+        distribution of their detrainment levels. For other combinations, call those
+        methods directly.
+
+        Parameters
+        ----------
+        pressure : `pint.Quantity`
+            Pressure, ordered from the surface upward
+        temperature : `pint.Quantity`
+            Temperature at each pressure
+        specific_humidity : `pint.Quantity`
+            Specific humidity at each pressure
+        height : `pint.Quantity`, optional
+            Geopotential height at each pressure. If not given, it is integrated
+            hydrostatically from 0 m.
+        u, v : `pint.Quantity`, optional
+            Wind components at each pressure, for wind barbs
+        entrain : bool, optional
+            Add the entraining parcel ensemble and detrainment histogram. Defaults to True.
+        parcel_h_std, ensemble_size, entrainment_rates
+            Passed to :meth:`plot_entraining_parcels`
+        mixed_layer_depth, virtual
+            Passed to :meth:`plot_profile`
+        whiskers : bool, optional
+            Draw adiabatic displacement whiskers. Defaults to True.
+        barb_spacing : `pint.Quantity`, optional
+            Minimum pressure interval between wind barbs. Defaults to 50 hPa.
+
+        Returns
+        -------
+        dict
+            The profile artists from :meth:`plot_profile`, plus ``'histogram'``, the
+            detrainment panel (or None)
+
+        """
+        artists = self.plot_profile(pressure, temperature, specific_humidity, height,
+                                    mixed_layer_depth=mixed_layer_depth, virtual=virtual)
+        self.plot_relative_humidity_lines()
+        artists['histogram'] = None
+        if entrain:
+            self.plot_entraining_parcels(entrainment_rates, parcel_h_std, ensemble_size)
+            artists['histogram'] = self.plot_detrainment_histogram()
+        self.plot_parcel()
+        self.shade_cape()
+        self.shade_cin()
+        self.mark_level(self.profile['lcl_pressure'], color='darkorange')
+        if self.profile['lfc_pressure'] is not None:
+            self.mark_level(self.profile['lfc_pressure'], color='magenta')
+        if whiskers:
+            self.plot_displacement_whiskers()
+        if u is not None and v is not None:
+            if barb_spacing is None:
+                barb_spacing = units.Quantity(50, 'hPa')
+            keep = _thin_levels(pressure.m_as('hPa'), barb_spacing.m_as('hPa'))
+            self.plot_barbs(pressure[keep], u[keep], v[keep])
+        self.ax.legend(loc='center left')
+        return artists
 
     def plot_profile(self, pressure, temperature, specific_humidity, height=None, *,
                      surface_height=None, mixed_layer_depth=None, virtual=True,
@@ -773,14 +849,14 @@ class EnergyMassDiagram:
         kwargs.setdefault('linewidths', 3)
         return self.ax.add_collection(LineCollection(segments, **kwargs))
 
-    def plot_entraining_parcels(self, entrainment_rates=None, surface_mse_spread=None,
-                                ensemble_size=21, below_lcl_alpha=0.35, **kwargs):
+    def plot_entraining_parcels(self, entrainment_rates=None, parcel_h_std=None,
+                                ensemble_size=7, below_lcl_alpha=0.35, **kwargs):
         r"""Plot an ensemble of entraining parcels, each drawn up to its detrainment level.
 
         The parcels start from the mixed-layer parcel :math:`h_0` computed by
         :meth:`plot_profile`, offset by :math:`\delta`. The offsets are not a random
         sample: they are ``ensemble_size`` evenly spaced quantiles of a normal
-        distribution with standard deviation ``surface_mse_spread``, so the ensemble is
+        distribution with standard deviation ``parcel_h_std``, so the ensemble is
         symmetric and the same every time. Each parcel rises undiluted through the mixed
         layer, then entrains environmental air at a fixed rate :math:`\epsilon` per unit
         height:
@@ -795,14 +871,14 @@ class EnergyMassDiagram:
         Parameters
         ----------
         entrainment_rates : `pint.Quantity`, optional
-            Entrainment rates (inverse length). Defaults to 0 to 1.95 /km in steps of
-            0.05 /km.
-        surface_mse_spread : `pint.Quantity`, optional
+            Entrainment rates (inverse length). Defaults to 0, 0.25, 0.5, 1, and 2 /km:
+            undilute, then doubling.
+        parcel_h_std : `pint.Quantity`, optional
             Standard deviation of the parcels' starting moist static energy. Defaults to
             2000 J/kg.
         ensemble_size : int, optional
             Number of starting values. Each is combined with every entrainment rate.
-            An odd number includes the undisturbed parcel. Defaults to 21.
+            An odd number includes the undisturbed parcel. Defaults to 7.
         below_lcl_alpha : float, optional
             Strength of the paths' color below the LCL, relative to above it; the color is
             blended toward white rather than made transparent, so that overlapping paths
@@ -823,9 +899,9 @@ class EnergyMassDiagram:
         """
         prof = self._require_profile()
         if entrainment_rates is None:
-            entrainment_rates = units.Quantity(np.arange(0, 2, 0.05), '1/km')
-        if surface_mse_spread is None:
-            surface_mse_spread = units.Quantity(2000, 'J/kg')
+            entrainment_rates = units.Quantity([0, 0.25, 0.5, 1, 2], '1/km')
+        if parcel_h_std is None:
+            parcel_h_std = units.Quantity(2000, 'J/kg')
 
         p = prof['pressure'].m_as('hPa')
         mse = prof['mse'].m_as('J/kg')
@@ -836,7 +912,7 @@ class EnergyMassDiagram:
         mse_layer = 0.5 * (mse[1:] + mse[:-1])
         rates = entrainment_rates.m_as('1/m')
         start = prof['mixed_layer_top']
-        offsets = _gaussian_representatives(surface_mse_spread.m_as('J/kg'), ensemble_size)
+        offsets = _gaussian_representatives(parcel_h_std.m_as('J/kg'), ensemble_size)
 
         segments, below_segments, detrain = [], [], []
         for offset in offsets:
