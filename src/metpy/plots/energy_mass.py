@@ -297,6 +297,7 @@ class EnergyMassDiagram:
         self.adiabat_ruling = None
         self.detrainment_pressures = None
         self.never_buoyant_count = 0
+        self.never_buoyant_top = None
 
     def _require_profile(self):
         if self.profile is None:
@@ -1125,7 +1126,8 @@ class EnergyMassDiagram:
         green (most), and drawn paler below that LCL, where this test does not apply. All
         parcels gain the undilute parcel's freezing jump at the 0 degC level.
         Parcels that are never buoyant end just above the LCL; they are counted in the
-        ``never_buoyant_count`` attribute.
+        ``never_buoyant_count`` attribute, and the pressure where their paths end is the
+        ``never_buoyant_top`` attribute.
 
         Parameters
         ----------
@@ -1182,6 +1184,7 @@ class EnergyMassDiagram:
         segments, below_segments, detrain = [], [], []
         colors, below_colors = [], []
         self.never_buoyant_count = 0
+        never_tops = []
         for rate, color in zip(rates, rate_colors, strict=True):
             for offset in offsets if rate > 0 else [0.]:
                 # Exact solution across each layer, so coarse soundings cannot overshoot
@@ -1201,6 +1204,7 @@ class EnergyMassDiagram:
                     detrain.append(p[top])
                 else:
                     self.never_buoyant_count += 1
+                    never_tops.append(p[min(top + 1, len(p) - 1)])  # Where its path ends
                 path = _freezing_step(parcel[:top + 2] / 1000, p[:top + 2], freezing,
                                       freezing_p, jump / 1000)
                 below, above = _split_path(*path, lcl_p)
@@ -1219,14 +1223,17 @@ class EnergyMassDiagram:
                                               **kwargs))
         self.ax.add_collection(LineCollection(segments, colors=colors, **kwargs))
         self.detrainment_pressures = units.Quantity(np.array(detrain), 'hPa')
+        self.never_buoyant_top = (units.Quantity(np.mean(never_tops), 'hPa') if never_tops
+                                  else None)
         return self.detrainment_pressures
 
     def plot_detrainment_histogram(self, detrainment_pressures=None, bins=None, rect=None,
-                                   never_buoyant=None, **kwargs):
+                                   never_buoyant=None, never_buoyant_pressure=None,
+                                   **kwargs):
         r"""Add a side panel showing the distribution of parcel detrainment levels.
 
         Percentages are of all parcels. Parcels that were never buoyant appear as a thin
-        dark spike at the LCL, where they end.
+        dark spike at the top of their short paths, just above the LCL.
 
         Parameters
         ----------
@@ -1236,6 +1243,9 @@ class EnergyMassDiagram:
             Number of parcels that were never buoyant. Defaults to the count from the last
             call to :meth:`plot_entraining_parcels` when ``detrainment_pressures`` is not
             given, and to 0 otherwise.
+        never_buoyant_pressure : `pint.Quantity`, optional
+            Where to draw the never-buoyant spike. Defaults to where those parcels' paths
+            ended in the last call to :meth:`plot_entraining_parcels`, or else the LCL.
         bins : array-like, optional
             Pressure bin edges in hPa. Defaults to 20 edges from 1000 to 150 hPa.
         rect : tuple[float, float, float, float], optional
@@ -1275,11 +1285,15 @@ class EnergyMassDiagram:
         hist_ax.barh(0.5 * (bins[1:] + bins[:-1]), percent, height=np.diff(bins), **kwargs)
         hist_ax.set_xscale('function', functions=(lambda x: np.sqrt(np.clip(x, 0, None)),
                                                   np.square))
-        if never_buoyant and self.profile is not None:
-            lcl_p = self.profile['lcl_pressure'].m_as('hPa')
-            hist_ax.barh(lcl_p, 100 * never_buoyant / total, height=4, color='dimgrey',
+        if never_buoyant_pressure is None:
+            never_buoyant_pressure = self.never_buoyant_top
+            if never_buoyant_pressure is None and self.profile is not None:
+                never_buoyant_pressure = self.profile['lcl_pressure']
+        if never_buoyant and never_buoyant_pressure is not None:
+            spike_p = never_buoyant_pressure.m_as('hPa')
+            hist_ax.barh(spike_p, 100 * never_buoyant / total, height=4, color='dimgrey',
                          linewidth=0)
-            hist_ax.text(100 * never_buoyant / total, lcl_p, ' never\n buoyant',
+            hist_ax.text(100 * never_buoyant / total, spike_p, ' never\n buoyant',
                          va='center', fontsize=7, color='dimgrey')
         hist_ax.set_xlim(0, 100)
         hist_ax.set_xticks([0, 10, 40, 100])

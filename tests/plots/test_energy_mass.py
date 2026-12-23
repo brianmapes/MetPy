@@ -452,3 +452,19 @@ def test_adiabat_ruling_tangent_to_whiskers(sounding):
         assert whisker_slope[0] == pytest.approx(line_slope, rel=0.05)
         emd.plot_adiabat_ruling()  # Again, to hit removal
         assert len(emd.adiabat_ruling.get_segments()) > 5
+
+
+def test_never_buoyant_spike_at_top_of_short_paths(sounding):
+    """Test that the never-buoyant spike sits where those parcels' paths end."""
+    p, t, q = sounding
+    t = t + np.interp(p.m, [300, 400, 920, 940], [0, 8, 8, 0]) * units.delta_degC  # A cap
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        # Strong entrainment, so some parcels are never buoyant
+        emd.plot_entraining_parcels(np.array([0, 4, 8]) / units.km)
+        assert emd.never_buoyant_count > 0
+        top = emd.never_buoyant_top
+        assert top < emd.profile['lcl_pressure']
+        spike = emd.plot_detrainment_histogram().patches[-1]
+        assert spike.get_y() + spike.get_height() / 2 == pytest.approx(top.m)
