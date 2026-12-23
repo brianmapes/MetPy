@@ -421,3 +421,34 @@ def test_condensate_loading_raises_threshold(sounding):
         unloaded = emd.profile['smse_virtual']
         cloudy = emd.profile['pressure'] < emd.profile['lcl_pressure'] - 100 * units.hPa
         assert np.all(loaded[cloudy] > unloaded[cloudy])
+
+
+def test_displacement_whiskers_on_smse_only(sounding):
+    """Test that whiskers default to h_s only, labeled for the legend."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        whiskers = emd.plot_displacement_whiskers()
+        assert whiskers.get_label() == r'$\pm$10 hPa adiabatic'
+        n = len(whiskers.get_segments())
+        assert len(emd.plot_displacement_whiskers(all_curves=True).get_segments()) == 3 * n
+
+
+def test_adiabat_ruling_tangent_to_whiskers(sounding):
+    """Test that the ruling line for a level's s meets its h_s along the whisker."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q, ptop=p[-1])
+        prof = emd.profile
+        i = 20
+        line = emd.plot_adiabat_ruling(prof['dse'][i:i + 1]).get_segments()[0]
+        assert line[i, 0] == pytest.approx(prof['smse'][i].m_as('kJ/kg'))
+        whisker = emd.plot_displacement_whiskers(prof['pressure'][i:i + 1],
+                                                 displacement=1 * units.hPa).get_segments()[0]
+        whisker_slope = np.diff(whisker[:, 0]) / np.diff(whisker[:, 1])
+        line_slope = np.gradient(line[:, 0], line[:, 1])[i]
+        assert whisker_slope[0] == pytest.approx(line_slope, rel=0.05)
+        emd.plot_adiabat_ruling()  # Again, to hit removal
+        assert len(emd.adiabat_ruling.get_segments()) > 5

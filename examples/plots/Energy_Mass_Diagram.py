@@ -17,12 +17,11 @@ https://xkcd.com/3032/.
 """
 
 import matplotlib.pyplot as plt
-from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 import pandas as pd
 
 import metpy.calc as mpcalc
 from metpy.cbook import get_test_data
-from metpy.plots import EnergyMassDiagram, Hodograph
+from metpy.plots import EnergyMassDiagram
 from metpy.units import units
 
 ###########################################
@@ -61,11 +60,11 @@ emd.ax.legend(loc='center left')
 
 ###########################################
 # The full diagram, in one call. The lifted parcel's dry static energy and humidity are
-# mass-weighted means over the lowest 50 hPa (``mixed_layer_depth``, the pale green box at
-# the bottom, spanning the range of :math:`h` in that layer), and the diagram finds
-# that parcel's LCL (thin orange line) and LFC (magenta mark) itself, so mixed-layer CAPE
-# and CIN are the matching values to print. The sounding is cut off at its convective top,
-# above which no lower-tropospheric parcel can be buoyant; pass ``ptop`` to show more.
+# mass-weighted means over the lowest 50 hPa (``mixed_layer_depth``), marked by the pale
+# green box at the bottom, centered on the parcel's :math:`h`. The diagram finds that
+# parcel's LCL (thin orange line) and LFC itself, so mixed-layer CAPE and CIN are the
+# matching values to print. The sounding is cut off at its convective top, above which no
+# lower-tropospheric parcel can be buoyant; pass ``ptop`` to show more.
 #
 # With ``entrain=True``, 7 parcels of varied starting energy (``parcel_h_std``) each
 # entrain at 4 rates, shaded from dark green (0.25 /km) to light green (2 /km); the single
@@ -74,10 +73,13 @@ emd.ax.legend(loc='center left')
 # where it is no longer buoyant, and the side panel shows where they detrain, with those
 # never buoyant as a spike at the LCL. Every parcel's path steps right by :math:`L_f q_c` at
 # the 0 degC level, where up to 1 g/kg of carried condensate (``max_condensate``) freezes,
-# a sharp marker of that level. Also shown are adiabatic displacement whiskers, wind
-# barbs, and a hodograph inset placed with ordinary matplotlib tools. Buoyancy shading and
-# virtual-temperature corrections are available as options, but off by default: the
-# curve crossings tell the story.
+# a sharp marker of that level.
+#
+# The red whiskers show how :math:`h_s` changes under a 10 hPa adiabatic displacement up or
+# down; :math:`s` and :math:`h` do not change at all. ``ruling=True`` instead rules the
+# whole diagram with :math:`h_s` along dry adiabats, to which the whiskers are tangent.
+# Buoyancy shading and virtual-temperature corrections are available as options, but off
+# by default: the curve crossings tell the story.
 
 cape, cin = mpcalc.mixed_layer_cape_cin(p, T, Td, depth=50 * units.hPa)
 
@@ -93,10 +95,8 @@ emd.ax.text(0.6, 0.62,
             transform=emd.ax.transAxes, va='top', fontsize=10,
             bbox={'facecolor': 'white', 'alpha': 0.8})
 
-ax_hod = inset_axes(emd.ax, '30%', '30%', loc='upper left')
-hodo = Hodograph(ax_hod, component_range=60)
-hodo.add_grid(increment=20)
-hodo.plot_colormapped(u, v, z)
+# A hodograph inset can be added as for a skew-T, with ``inset_axes`` and
+# `~metpy.plots.Hodograph`; the wind barbs are usually enough here.
 
 ###########################################
 # For teaching: energy is area on this diagram. Reference boxes, placed wherever the

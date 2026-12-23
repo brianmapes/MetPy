@@ -294,6 +294,7 @@ class EnergyMassDiagram:
         self.profile = None
         self._profiles = []
         self.relative_humidity_lines = None
+        self.adiabat_ruling = None
         self.detrainment_pressures = None
         self.never_buoyant_count = 0
 
@@ -330,12 +331,12 @@ class EnergyMassDiagram:
                       v=None, *, entrain=True, parcel_h_std=None, ensemble_size=7,
                       entrainment_rates=None, mixed_layer_depth=None, ptop=None,
                       max_condensate=None, virtual=False, shade_buoyancy=False, whiskers=True,
-                      barb_spacing=None):
+                      ruling=False, barb_spacing=None):
         r"""Draw the standard energy-mass diagram of a sounding in one call.
 
         This draws the profiles (:meth:`plot_profile`), relative humidity lines, the
-        lifted parcel and its source layer, a line at its LCL and a mark at its LFC,
-        adiabatic displacement whiskers, and wind barbs if winds are given. With
+        lifted parcel and its source layer, a line at its LCL, adiabatic displacement
+        whiskers on :math:`h_s`, and wind barbs if winds are given. With
         ``entrain=True`` it adds an ensemble of entraining parcels and the distribution of
         their detrainment levels.
         Buoyancy is left for the eye to judge from where the curves cross, unless
@@ -364,7 +365,11 @@ class EnergyMassDiagram:
             Shade the parcel's positive (:meth:`shade_cape`) and negative
             (:meth:`shade_cin`) buoyancy. Defaults to False.
         whiskers : bool, optional
-            Draw adiabatic displacement whiskers. Defaults to True.
+            Draw adiabatic displacement whiskers on :math:`h_s`
+            (:meth:`plot_displacement_whiskers`). Defaults to True.
+        ruling : bool, optional
+            Rule the diagram with :math:`h_s` along dry adiabats
+            (:meth:`plot_adiabat_ruling`). Defaults to False.
         barb_spacing : `pint.Quantity`, optional
             Minimum pressure interval between wind barbs. Defaults to 50 hPa.
 
@@ -389,10 +394,10 @@ class EnergyMassDiagram:
             self.shade_cape()
             self.shade_cin()
         self.plot_lcl()
-        if self.profile['lfc_pressure'] is not None:
-            self.mark_level(self.profile['lfc_pressure'], color='magenta')
         if whiskers:
             self.plot_displacement_whiskers()
+        if ruling:
+            self.plot_adiabat_ruling()
         if u is not None and v is not None:
             if barb_spacing is None:
                 barb_spacing = units.Quantity(50, 'hPa')
@@ -989,13 +994,15 @@ class EnergyMassDiagram:
         kwargs.setdefault('linewidth', 3)
         return self.ax.plot([h - half, h + half], [lev, lev], **kwargs)
 
-    def plot_displacement_whiskers(self, levels=None, displacement=None, **kwargs):
-        r"""Show how each profile would shift if displaced adiabatically up and down.
+    def plot_displacement_whiskers(self, levels=None, displacement=None, all_curves=False,
+                                   **kwargs):
+        r"""Show how :math:`h_s` would shift if the air were displaced adiabatically.
 
-        At each level, an adiabatic displacement of ``displacement`` leaves :math:`s` and
-        :math:`h` unchanged (vertical whiskers), while :math:`h_s` changes along a tilted
-        whisker. This shows at a glance how gravity waves or larger-scale vertical motion
-        move the curves relative to one another.
+        An adiabatic displacement of ``displacement`` up and down leaves :math:`s` and
+        :math:`h` unchanged, but moves :math:`h_s` along a tilted whisker. That tilt is the
+        one nonlinear effect the diagram needs to show: how gravity waves or larger-scale
+        vertical motion move :math:`h_s` relative to the conserved curves. The whiskers are
+        labeled for the legend. See also :meth:`plot_adiabat_ruling`.
 
         Parameters
         ----------
@@ -1004,6 +1011,8 @@ class EnergyMassDiagram:
             every 100 hPa from 900 to 200 hPa.
         displacement : `pint.Quantity`, optional
             Pressure displacement each way. Defaults to 10 hPa.
+        all_curves : bool, optional
+            Also draw the (vertical) whiskers on :math:`s` and :math:`h`. Defaults to False.
         kwargs
             Other keyword arguments to pass to :class:`matplotlib.collections.LineCollection`
 
@@ -1035,14 +1044,65 @@ class EnergyMassDiagram:
             smse = prof['smse'][i].m_as('kJ/kg')
             segments.append(np.column_stack(([smse - dhs, smse + dhs], p_pair)))
             colors.append('r')
-            for name, color in (('dse', 'k'), ('mse', 'b')):
-                value = prof[name][i].m_as('kJ/kg')
-                segments.append(np.column_stack(([value, value], p_pair)))
-                colors.append(color)
+            if all_curves:
+                for name, color in (('dse', 'k'), ('mse', 'b')):
+                    value = prof[name][i].m_as('kJ/kg')
+                    segments.append(np.column_stack(([value, value], p_pair)))
+                    colors.append(color)
 
         kwargs.setdefault('colors', colors)
         kwargs.setdefault('linewidths', 3)
+        kwargs.setdefault('label', f'$\\pm${displacement.m_as("hPa"):g} hPa adiabatic')
         return self.ax.add_collection(LineCollection(segments, **kwargs))
+
+    def plot_adiabat_ruling(self, dse=None, **kwargs):
+        r"""Rule the diagram with saturation moist static energy along dry adiabats.
+
+        Air displaced adiabatically keeps its :math:`s`, so its temperature at each pressure
+        is :math:`T = (s - g z)/c_p`, using the sounding's heights, and its saturation moist
+        static energy follows :math:`h_s = s + L_v q_s(T, p)`. Each line is that path for
+        one value of :math:`s`. The line through any point of the environment's
+        :math:`h_s` curve shows how that air's :math:`h_s` changes when displaced, just as
+        the whiskers of :meth:`plot_displacement_whiskers` do. This is an alternative to
+        those whiskers, playing the role of a skew-T's adiabats.
+
+        Parameters
+        ----------
+        dse : `pint.Quantity`, optional
+            Dry static energies of the lines. Defaults to every 5 kJ/kg across the
+            current energy axis.
+        kwargs
+            Other keyword arguments to pass to :class:`matplotlib.collections.LineCollection`
+
+        Returns
+        -------
+        matplotlib.collections.LineCollection
+            instance created
+
+        """
+        prof = self._require_profile()
+        if self.adiabat_ruling:
+            self.adiabat_ruling.remove()
+        if dse is None:
+            left, right = self.ax.get_xlim()
+            dse = units.Quantity(np.arange(5 * np.ceil(left / 5), right, 5), 'kJ/kg')
+
+        pressure, height = prof['pressure'], prof['height']
+        p = pressure.m_as('hPa')
+        lines = []
+        for s0 in np.atleast_1d(dse.m_as('J/kg')):
+            temperature = ((units.Quantity(s0, 'J/kg') - g * height) / Cp_d).to('K')
+            valid = temperature.m > 150  # Too cold to matter, and beyond the fits
+            smse = (units.Quantity(s0, 'J/kg') + Lv * _saturation_specific_humidity(
+                pressure[valid], temperature[valid])).m_as('kJ/kg')
+            lines.append(np.column_stack((smse, p[valid])))
+
+        kwargs.setdefault('colors', 'tab:red')
+        kwargs.setdefault('alpha', 0.25)
+        kwargs.setdefault('linewidths', 0.6)
+        kwargs.setdefault('zorder', Line2D.zorder - 0.6)
+        self.adiabat_ruling = self.ax.add_collection(LineCollection(lines, **kwargs))
+        return self.adiabat_ruling
 
     def plot_entraining_parcels(self, entrainment_rates=None, parcel_h_std=None,
                                 ensemble_size=7, below_lcl_alpha=0.35, **kwargs):
