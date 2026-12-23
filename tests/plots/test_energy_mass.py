@@ -10,7 +10,7 @@ import pytest
 import metpy.calc as mpcalc
 from metpy.constants import Cp_d, g
 from metpy.plots import EnergyMassDiagram
-from metpy.plots.energy_mass import _hydrostatic_height
+from metpy.plots.energy_mass import _gaussian_representatives, _hydrostatic_height
 from metpy.testing import assert_almost_equal, autoclose_figure
 from metpy.units import units
 
@@ -36,12 +36,15 @@ def test_energy_mass_api(sounding):
     emd.plot_profile(p, t, q)
     emd.plot_relative_humidity_lines()
     emd.plot_relative_humidity_lines()  # Call again to hit removal
-    emd.plot_entraining_parcels(seed=0, ensemble_size=5)
+    emd.plot_entraining_parcels(ensemble_size=5)
     emd.plot_detrainment_histogram()
     emd.plot_parcel()
     emd.shade_cape()
     emd.mark_level(900 * units.hPa, color='darkorange')
     emd.plot_displacement_whiskers()
+    wind = np.linspace(-10, 30, p.size) * units('m/s')
+    emd.plot_barbs(p[::4], wind[::4], wind[::4] / 2)
+    emd.ax.set_xlim(250, 370)  # Limits can be set after plotting
     emd.add_rce_reference()
     return fig
 
@@ -108,17 +111,76 @@ def test_rce_reference_areas_balance():
                                                                .m_as('kJ/kg'))
 
 
-def test_entraining_parcels_reproducible(sounding):
-    """Test that a seed makes the parcel ensemble reproducible, and undilute is deepest."""
+def test_entraining_parcels_symmetric_and_repeatable(sounding):
+    """Test that the parcel ensemble is deterministic and the undilute parcel is deepest."""
     p, t, q = sounding
     with autoclose_figure() as fig:
         emd = EnergyMassDiagram(fig)
         emd.plot_profile(p, t, q)
         rates = np.array([0, 0.5, 1.0]) / units.km
-        first = emd.plot_entraining_parcels(rates, ensemble_size=3, seed=42)
-        second = emd.plot_entraining_parcels(rates, ensemble_size=3, seed=42)
+        first = emd.plot_entraining_parcels(rates, ensemble_size=3)
+        second = emd.plot_entraining_parcels(rates, ensemble_size=3)
         assert_almost_equal(first, second)
         # With no spread, the undilute parcel detrains highest (lowest pressure)
         tops = emd.plot_entraining_parcels(rates, surface_mse_spread=0 * units('J/kg'),
                                            ensemble_size=1)
         assert tops[0] == tops.min()
+
+
+def test_gaussian_representatives():
+    """Test that the starting offsets are symmetric normal quantiles."""
+    offsets = _gaussian_representatives(2000., 5)
+    assert_almost_equal(offsets, -offsets[::-1])
+    assert offsets[2] == 0
+    assert_almost_equal(offsets[-1], 2000 * 1.28155, 1)
+
+
+def test_entraining_parcels_coarse_sounding_no_overshoot(sounding):
+    """Test that a parcel stays between its start and the environment on coarse levels."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p[::6], t[::6], q[::6])
+        emd.plot_entraining_parcels(np.array([3.]) / units.km,
+                                    surface_mse_spread=0 * units('J/kg'), ensemble_size=1)
+        h = emd.ax.collections[-1].get_segments()[0][:, 0]
+        mse = emd.profile['mse'].m_as('kJ/kg')[:len(h)]
+        assert np.all(h >= mse.min() - 1e-9)
+        assert np.all(h <= h[0] + 1e-9)
+
+
+def test_mixed_layer_parcel(sounding):
+    """Test that the lifted parcel is the mixed-layer mean, with a settable depth."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q, mixed_layer_depth=100 * units.hPa)
+        prof = emd.profile
+        expected = mpcalc.mixed_layer(p, prof['mse'], depth=100 * units.hPa)[0]
+        assert_almost_equal(prof['parcel_mse'], expected)
+        assert prof['pressure'][prof['mixed_layer_top']] <= 900 * units.hPa
+
+
+def test_fit_energy_limits(sounding):
+    """Test that the energy axis floats with the data and refits to new y limits."""
+    p, t, q = sounding
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        emd.plot_profile(p, t, q)
+        left, right = emd.ax.get_xlim()
+        assert left <= emd.profile['dse'].m_as('kJ/kg').min() - 5
+        assert left % 10 == 0 and right % 10 == 0
+        emd.ax.set_ylim(1000, 700)
+        _, right_low = emd.fit_energy_limits()
+        assert right_low <= right
+
+
+def test_plot_barbs_plot_units():
+    """Test barb unit conversion, and the error when units are missing."""
+    with autoclose_figure() as fig:
+        emd = EnergyMassDiagram(fig)
+        p = [1000, 500] * units.hPa
+        emd.plot_barbs(p, [10, 20] * units('m/s'), [0, 5] * units('m/s'),
+                       plot_units='knots')
+        with pytest.raises(ValueError, match='units must be attached'):
+            emd.plot_barbs(p, [10, 20], [0, 5], plot_units='knots')
